@@ -4,6 +4,7 @@ build/
 dist/
 .venv/
 /pcf-source.txt
+.env
 pcf-llm.env
 /pcf-runtime/
 *.[xX][lL][sS][xX].json

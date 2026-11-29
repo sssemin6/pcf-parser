@@ -14,6 +14,7 @@ _CHAT = "/v1/chat/completions"
 _MAX_RESPONSE = 2 * 1024 * 1024
 _FENCE = re.compile(r"\s*\x60{3}(?:json)?[ \t]*\r?\n(.*?)\r?\n\x60{3}\s*", re.I | re.S)
 _ENV_NAME = "pcf-llm.env"
+_WINDOWS_ENV = Path(r"C:\.env") if os.name == "nt" else None
 _QUOTED_VALUE = re.compile(r"""(?:"([^"]*)"|'([^']*)')\s*(?:#.*)?""")
 
 
@@ -21,37 +22,38 @@ class GatewayError(RuntimeError):
     pass
 
 
+def _read_settings(path: Path) -> dict[str, str] | None:
+    try:
+        lines = path.read_text(encoding="utf-8-sig").splitlines()
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeError):
+        raise GatewayError(f"Could not read {path}. Save it as UTF-8.") from None
+
+    settings = {}
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        name, separator, value = line.partition("=")
+        name, value = name.strip(), value.strip()
+        if not separator or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+            continue
+        if value.startswith(('"', "'")):
+            quoted = _QUOTED_VALUE.fullmatch(value)
+            if quoted is None:
+                continue
+            value = quoted[1] if quoted[1] is not None else quoted[2]
+        else:
+            value = re.split(r"(?:^|\s+)#", value, maxsplit=1)[0].strip()
+        settings[name] = value
+    return settings
+
+
 def _file_settings() -> list[dict[str, str]]:
     project = Path(__file__).resolve().parents[1]
     paths = dict.fromkeys((project / _ENV_NAME, Path.cwd() / _ENV_NAME))
-    files = []
-    for path in paths:
-        try:
-            lines = path.read_text(encoding="utf-8-sig").splitlines()
-        except FileNotFoundError:
-            continue
-        except (OSError, UnicodeError):
-            raise GatewayError(f"Could not read {path}. Save it as UTF-8.") from None
-
-        settings = {}
-        for line in lines:
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            name, separator, value = line.partition("=")
-            name, value = name.strip(), value.strip()
-            if not separator or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
-                continue
-            if value.startswith(('"', "'")):
-                quoted = _QUOTED_VALUE.fullmatch(value)
-                if quoted is None:
-                    continue
-                value = quoted[1] if quoted[1] is not None else quoted[2]
-            else:
-                value = re.split(r"(?:^|\s+)#", value, maxsplit=1)[0].strip()
-            settings[name] = value
-        files.append(settings)
-    return files
+    return [settings for path in paths if (settings := _read_settings(path)) is not None]
 
 
 def completion_json(content: str) -> dict:
@@ -78,10 +80,13 @@ class GatewayClient:
 
     @classmethod
     def from_env(cls) -> "GatewayClient":
+        windows_settings = _read_settings(_WINDOWS_ENV) if _WINDOWS_ENV is not None else None
         file_settings = None
 
         def setting(*names: str) -> str:
             nonlocal file_settings
+            if windows_settings is not None:
+                return next((windows_settings[name] for name in names if windows_settings.get(name)), "")
             for name in names:
                 value = os.environ.get(name, "").strip()
                 if value:
@@ -95,6 +100,8 @@ class GatewayClient:
         models = setting("PCF_LLM_MODEL", "MAILSEARCH_GATEWAY_REWRITE_MODEL", "MAILSEARCH_GATEWAY_ANSWER_MODELS")
         model = next((name.strip() for name in models.split(",") if name.strip()), "")
         if not raw or not key or not model:
+            if windows_settings is not None:
+                raise GatewayError(r"Set PCF_LLM_URL, PCF_LLM_API_KEY, and PCF_LLM_MODEL in C:\.env.")
             raise GatewayError("Set PCF_LLM_URL, PCF_LLM_API_KEY, and PCF_LLM_MODEL in the environment or pcf-llm.env. "
                                "MAILSEARCH_GATEWAY equivalents are also supported.")
         if any(ord(char) <= 32 or ord(char) >= 127 for char in raw):

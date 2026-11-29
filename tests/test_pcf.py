@@ -18,7 +18,7 @@ from PIL import Image
 from pcf_parser import database
 from pcf_parser.cli import main
 from pcf_parser.ingest import ingest
-from pcf_parser.llm import GatewayClient
+from pcf_parser.llm import GatewayClient, GatewayError
 from pcf_parser.parser import parse_document, search_text
 
 
@@ -124,6 +124,9 @@ def _write_split_word(path: Path) -> None:
 
 class ParserTest(unittest.TestCase):
     def setUp(self):
+        windows_env = patch("pcf_parser.llm._WINDOWS_ENV", None)
+        windows_env.start()
+        self.addCleanup(windows_env.stop)
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
@@ -446,12 +449,41 @@ class ParserTest(unittest.TestCase):
         )
         with (patch("pcf_parser.llm.__file__", str(project / "pcf_parser" / "llm.py")),
               patch("pcf_parser.llm.Path.cwd", return_value=self.root),
+              patch("pcf_parser.llm._WINDOWS_ENV", self.root / ".env"),
               patch.dict(os.environ, {"PCF_LLM_URL": "https://env.example.test",
                                      "MAILSEARCH_GATEWAY_ANSWER_MODELS": "env-model, fallback",
                                      "MAILSEARCH_GATEWAY_TLS_VERIFY": "1"}, clear=True)):
             client = GatewayClient.from_env()
             self.assertEqual((client.host, client.model, client.key), ("env.example.test", "env-model", "file-key"))
             self.assertTrue(client.context.check_hostname)
+
+    def test_gateway_uses_windows_root_env_as_one_configuration(self):
+        root_env = self.root / ".env"
+        root_env.write_text(
+            "# Windows root configuration\nPCF_LLM_URL=https://root.example.test\n"
+            "PCF_LLM_API_KEY='root-test-key'\nPCF_LLM_MODEL=root-model\nPCF_LLM_TLS_VERIFY=1\n",
+            encoding="utf-8-sig",
+        )
+        with (patch("pcf_parser.llm._WINDOWS_ENV", root_env),
+              patch("pcf_parser.llm._file_settings", side_effect=AssertionError("Unexpected project fallback")),
+              patch.dict(os.environ, {"PCF_LLM_URL": "https://other.example.test",
+                                     "MAILSEARCH_GATEWAY_API_KEY": "other-test-key",
+                                     "PCF_LLM_MODEL": "other-model",
+                                     "PCF_LLM_TLS_VERIFY": "0"}, clear=True)):
+            client = GatewayClient.from_env()
+            self.assertEqual((client.host, client.key, client.model),
+                             ("root.example.test", "root-test-key", "root-model"))
+            self.assertTrue(client.context.check_hostname)
+
+    def test_gateway_reports_blank_windows_root_api_key_without_fallback(self):
+        root_env = self.root / ".env"
+        root_env.write_text("PCF_LLM_URL=https://root.example.test\nPCF_LLM_API_KEY=\nPCF_LLM_MODEL=root-model\n",
+                            encoding="utf-8")
+        with (patch("pcf_parser.llm._WINDOWS_ENV", root_env),
+              patch.dict(os.environ, {"MAILSEARCH_GATEWAY_API_KEY": "other-test-key"}, clear=True),
+              self.assertRaisesRegex(GatewayError, r"PCF_LLM_API_KEY.*C:\\\.env") as result):
+            GatewayClient.from_env()
+        self.assertNotIn("other-test-key", str(result.exception))
 
     def test_number_and_metadata_fallback_without_guessing(self):
         path = self.root / "Hull_No_H104_Plan_No_D-002.xlsx"
