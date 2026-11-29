@@ -60,4 +60,15 @@ Windows에서 `C:\.env`가 있으면 게이트웨이 설정 전체를 해당 파
 
 `C:\.env`가 없으면 기존 환경변수(onlyou 호환 변수 포함), 프로젝트 루트의 `pcf-llm.env`, 현재 작업 폴더의 `pcf-llm.env` 순으로 값을 찾습니다. 설정 파일은 `KEY=VALUE` 형식이며 `#` 주석, 빈 줄, 값 양쪽의 작은따옴표와 큰따옴표를 처리합니다. `.env`와 `pcf-llm.env`는 Git에서 제외됩니다.
 
-URL은 HTTPS를 사용합니다. Windows에서 사내 CA가 필요하면 `PCF_LLM_CA_FILE`에 PEM 파일 경로를 지정하세요. `PASS`·`WARN`·`FAIL`은 검토 판정이며, 명령은 파싱 실패나 검토 실행 오류가 있을 때 종료 코드 1을 반환합니다.
+`PASS`·`WARN`·`FAIL`은 검토 판정이며, 명령은 파싱 실패나 검토 실행 오류가 있을 때 종료 코드 1을 반환합니다.
+
+### 게이트웨이 TLS 인증서
+
+Windows 배포본은 기본적으로 Windows의 인증서 체인 검증을 사용합니다. GitHub 소스에서 `py -3 -m pip install .`을 실행해도 같은 검증 모듈이 설치됩니다. 별도 CA가 필요한 환경에서는 IT에서 제공한 PEM 인증서 번들의 경로를 `C:\.env`에 지정하세요.
+
+```dotenv
+PCF_LLM_TLS_VERIFY=1
+PCF_LLM_CA_FILE="C:\Certificates\company-ca.pem"
+```
+
+검증 실패 시 리포트에 인증서 오류 원인이 표시됩니다. 사내 CA가 누락된 경우 Windows의 신뢰 저장소에 등록하거나 PEM을 지정하세요. 호스트 이름 불일치나 만료는 게이트웨이 인증서 또는 URL을 확인해야 합니다.

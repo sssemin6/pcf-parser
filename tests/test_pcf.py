@@ -5,9 +5,12 @@ import os
 from pathlib import Path
 import runpy
 import sqlite3
+import ssl
+import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
 from docx import Document as make_word
@@ -494,6 +497,36 @@ class ParserTest(unittest.TestCase):
               self.assertRaisesRegex(GatewayError, r"C:\\\.env was not found.*hidden \.txt extension") as result):
             GatewayClient.from_env()
         self.assertNotIn("ignore-test-key", str(result.exception))
+
+    def test_windows_gateway_uses_native_tls_verification_by_default(self):
+        create_native_context = Mock()
+        with (patch("pcf_parser.llm.sys.platform", "win32"),
+              patch.dict(sys.modules, {"truststore": SimpleNamespace(SSLContext=create_native_context)}),
+              patch.dict(os.environ, {"PCF_LLM_URL": "https://gateway.example.test",
+                                     "PCF_LLM_API_KEY": "fixture-key",
+                                     "PCF_LLM_MODEL": "fixture-model"}, clear=True)):
+            client = GatewayClient.from_env()
+        create_native_context.assert_called_once_with(ssl.PROTOCOL_TLS_CLIENT)
+        self.assertIs(client.context, create_native_context.return_value)
+
+    def test_gateway_explains_certificate_failure_and_does_not_retry(self):
+        root_env = self.root / ".env"
+        root_env.write_text("PCF_LLM_URL=https://gateway.example.test\nPCF_LLM_API_KEY=fixture-key\n"
+                            "PCF_LLM_MODEL=fixture-model\nPCF_LLM_TLS_VERIFY=1\n", encoding="utf-8")
+        error = ssl.SSLCertVerificationError("untrusted chain")
+        error.verify_message = "unable to get local issuer certificate"
+        with (patch("pcf_parser.llm._WINDOWS_ENV", root_env),
+              patch("pcf_parser.llm.http.client.HTTPSConnection") as https):
+            client = GatewayClient.from_env()
+            connection = https.return_value
+            connection.request.side_effect = error
+            with self.assertRaisesRegex(GatewayError, "unable to get local issuer certificate") as raised:
+                client.complete("system", "document")
+        self.assertIn("PCF_LLM_CA_FILE", str(raised.exception))
+        self.assertNotIn("fixture-key", str(raised.exception))
+        https.assert_called_once()
+        connection.request.assert_called_once()
+        connection.close.assert_called_once()
 
     def test_number_and_metadata_fallback_without_guessing(self):
         path = self.root / "Hull_No_H104_Plan_No_D-002.xlsx"

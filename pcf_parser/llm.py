@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import ssl
+import sys
 from urllib.parse import urlsplit
 
 
@@ -69,6 +70,25 @@ def completion_json(content: str) -> dict:
     return data
 
 
+def _tls_context(verify: str, ca_file: str) -> ssl.SSLContext:
+    if verify == "1" and not ca_file and sys.platform == "win32":
+        try:
+            import truststore
+        except ModuleNotFoundError as exc:
+            if exc.name != "truststore":
+                raise
+        else:
+            return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+
+    context = ssl.create_default_context()
+    if ca_file:
+        context.load_verify_locations(cafile=ca_file)
+    if verify == "0":
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+    return context
+
+
 @dataclass(repr=False)
 class GatewayClient:
     host: str
@@ -128,14 +148,12 @@ class GatewayClient:
         if verify not in {"0", "1"} or (verify == "0" and ca_file):
             raise GatewayError("Set TLS verification to 0 or 1. A CA file requires TLS verification.")
         try:
-            context = ssl.create_default_context()
-            if ca_file:
-                context.load_verify_locations(cafile=ca_file)
-            if verify == "0":
-                context.check_hostname = False
-                context.verify_mode = ssl.CERT_NONE
+            context = _tls_context(verify, ca_file)
         except OSError:
-            raise GatewayError("Could not load the gateway TLS CA configuration.") from None
+            raise GatewayError(
+                "Could not load the gateway TLS configuration. "
+                "Check that PCF_LLM_CA_FILE points to a readable PEM CA bundle."
+            ) from None
         return cls(endpoint.hostname, port or 443, model, key, context)
 
     def complete(self, instructions: str, prompt: str) -> dict:
@@ -154,6 +172,13 @@ class GatewayClient:
             if response.status != 200:
                 raise GatewayError(f"LLM gateway returned HTTP {response.status}.")
             payload = response.read(_MAX_RESPONSE + 1)
+        except ssl.SSLCertVerificationError as exc:
+            reason = getattr(exc, "verify_message", None) or "certificate validation failed"
+            raise GatewayError(
+                f"TLS certificate verification failed for {self.host}: {reason}. "
+                "Check the gateway certificate and its trust chain. For a company CA, set "
+                r"PCF_LLM_CA_FILE in C:\.env to the approved PEM CA bundle, or use your OS trusted certificate store."
+            ) from None
         except (OSError, http.client.HTTPException, ValueError) as exc:
             raise GatewayError(f"LLM gateway request failed ({type(exc).__name__}).") from None
         finally:
