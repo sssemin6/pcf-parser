@@ -101,7 +101,13 @@ class GatewayClient:
         model = next((name.strip() for name in models.split(",") if name.strip()), "")
         if not raw or not key or not model:
             if windows_settings is not None:
-                raise GatewayError(r"Set PCF_LLM_URL, PCF_LLM_API_KEY, and PCF_LLM_MODEL in C:\.env.")
+                required = {"PCF_LLM_URL": raw, "PCF_LLM_API_KEY": key, "PCF_LLM_MODEL": model}
+                missing = ", ".join(name for name, value in required.items() if not value)
+                raise GatewayError(r"C:\.env is missing a value for " + missing + ".")
+            if _WINDOWS_ENV is not None:
+                raise GatewayError(r"C:\.env was not found. Check for a hidden .txt extension and save it as "
+                                   r"C:\.env, or set PCF_LLM_URL, PCF_LLM_API_KEY, and PCF_LLM_MODEL "
+                                   "in the environment or pcf-llm.env.")
             raise GatewayError("Set PCF_LLM_URL, PCF_LLM_API_KEY, and PCF_LLM_MODEL in the environment or pcf-llm.env. "
                                "MAILSEARCH_GATEWAY equivalents are also supported.")
         if any(ord(char) <= 32 or ord(char) >= 127 for char in raw):

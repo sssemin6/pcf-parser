@@ -481,9 +481,19 @@ class ParserTest(unittest.TestCase):
                             encoding="utf-8")
         with (patch("pcf_parser.llm._WINDOWS_ENV", root_env),
               patch.dict(os.environ, {"MAILSEARCH_GATEWAY_API_KEY": "other-test-key"}, clear=True),
-              self.assertRaisesRegex(GatewayError, r"PCF_LLM_API_KEY.*C:\\\.env") as result):
+              self.assertRaisesRegex(GatewayError, r"C:\\\.env is missing a value for PCF_LLM_API_KEY\.") as result):
             GatewayClient.from_env()
         self.assertNotIn("other-test-key", str(result.exception))
+
+    def test_gateway_reports_missing_windows_root_env_and_hidden_extension(self):
+        root_env = self.root / ".env"
+        (self.root / ".env.txt").write_text("PCF_LLM_API_KEY=ignore-test-key\n", encoding="utf-8")
+        with (patch("pcf_parser.llm._WINDOWS_ENV", root_env),
+              patch("pcf_parser.llm._file_settings", return_value=[]),
+              patch.dict(os.environ, {}, clear=True),
+              self.assertRaisesRegex(GatewayError, r"C:\\\.env was not found.*hidden \.txt extension") as result):
+            GatewayClient.from_env()
+        self.assertNotIn("ignore-test-key", str(result.exception))
 
     def test_number_and_metadata_fallback_without_guessing(self):
         path = self.root / "Hull_No_H104_Plan_No_D-002.xlsx"
