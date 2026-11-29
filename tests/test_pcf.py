@@ -1,6 +1,7 @@
 from contextlib import closing, redirect_stderr, redirect_stdout
 from io import BytesIO, StringIO
 import json
+import os
 from pathlib import Path
 import runpy
 import sqlite3
@@ -17,6 +18,7 @@ from PIL import Image
 from pcf_parser import database
 from pcf_parser.cli import main
 from pcf_parser.ingest import ingest
+from pcf_parser.llm import GatewayClient
 from pcf_parser.parser import parse_document, search_text
 
 
@@ -411,6 +413,45 @@ class ParserTest(unittest.TestCase):
         ask.assert_not_called()
         self.assertEqual(exited.exception.code, 1)
         self.assertIn("입력 폴더에 접근할 수 없습니다", error.getvalue())
+
+    def test_gateway_reads_project_config_from_another_working_directory(self):
+        project = self.root / "project"
+        work = self.root / "work"
+        project.mkdir()
+        work.mkdir()
+        (project / "pcf-llm.env").write_text(
+            '# Gateway configuration\n\nPCF_LLM_URL="https://project.example.test:8443/v1" # origin\n'
+            " PCF_LLM_API_KEY = 'test#key=part' \nPCF_LLM_MODEL=project-model   # review\n"
+            'PCF_LLM_CA_FILE="C:\\Company CA\\root.pem"\n',
+            encoding="utf-8-sig",
+        )
+        (work / "pcf-llm.env").write_text("PCF_LLM_MODEL=other-model\n", encoding="utf-8")
+
+        with (patch("pcf_parser.llm.__file__", str(project / "pcf_parser" / "llm.py")),
+              patch("pcf_parser.llm.Path.cwd", return_value=work),
+              patch.dict(os.environ, {}, clear=True),
+              patch("pcf_parser.llm.ssl.create_default_context") as create_context):
+            client = GatewayClient.from_env()
+            self.assertEqual((client.host, client.port, client.model, client.key),
+                             ("project.example.test", 8443, "project-model", "test#key=part"))
+            create_context.return_value.load_verify_locations.assert_called_once_with(cafile=r"C:\Company CA\root.pem")
+            self.assertNotIn("PCF_LLM_API_KEY", os.environ)
+
+    def test_gateway_uses_working_directory_and_prefers_environment_aliases(self):
+        project = self.root / "project"
+        (self.root / "pcf-llm.env").write_text(
+            "PCF_LLM_URL=https://file.example.test\nPCF_LLM_API_KEY=file-key\nPCF_LLM_MODEL=file-model\n"
+            "PCF_LLM_TLS_VERIFY=0\n",
+            encoding="utf-8",
+        )
+        with (patch("pcf_parser.llm.__file__", str(project / "pcf_parser" / "llm.py")),
+              patch("pcf_parser.llm.Path.cwd", return_value=self.root),
+              patch.dict(os.environ, {"PCF_LLM_URL": "https://env.example.test",
+                                     "MAILSEARCH_GATEWAY_ANSWER_MODELS": "env-model, fallback",
+                                     "MAILSEARCH_GATEWAY_TLS_VERIFY": "1"}, clear=True)):
+            client = GatewayClient.from_env()
+            self.assertEqual((client.host, client.model, client.key), ("env.example.test", "env-model", "file-key"))
+            self.assertTrue(client.context.check_hostname)
 
     def test_number_and_metadata_fallback_without_guessing(self):
         path = self.root / "Hull_No_H104_Plan_No_D-002.xlsx"

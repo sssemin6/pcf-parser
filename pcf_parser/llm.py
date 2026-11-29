@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import http.client
 import json
 import os
+from pathlib import Path
 import re
 import ssl
 from urllib.parse import urlsplit
@@ -12,14 +13,45 @@ from urllib.parse import urlsplit
 _CHAT = "/v1/chat/completions"
 _MAX_RESPONSE = 2 * 1024 * 1024
 _FENCE = re.compile(r"\s*\x60{3}(?:json)?[ \t]*\r?\n(.*?)\r?\n\x60{3}\s*", re.I | re.S)
+_ENV_NAME = "pcf-llm.env"
+_QUOTED_VALUE = re.compile(r"""(?:"([^"]*)"|'([^']*)')\s*(?:#.*)?""")
 
 
 class GatewayError(RuntimeError):
     pass
 
 
-def _env(name: str) -> str:
-    return os.environ.get(name, "").strip()
+def _file_settings() -> list[dict[str, str]]:
+    project = Path(__file__).resolve().parents[1]
+    paths = dict.fromkeys((project / _ENV_NAME, Path.cwd() / _ENV_NAME))
+    files = []
+    for path in paths:
+        try:
+            lines = path.read_text(encoding="utf-8-sig").splitlines()
+        except FileNotFoundError:
+            continue
+        except (OSError, UnicodeError):
+            raise GatewayError(f"Could not read {path}. Save it as UTF-8.") from None
+
+        settings = {}
+        for line in lines:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            name, separator, value = line.partition("=")
+            name, value = name.strip(), value.strip()
+            if not separator or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+                continue
+            if value.startswith(('"', "'")):
+                quoted = _QUOTED_VALUE.fullmatch(value)
+                if quoted is None:
+                    continue
+                value = quoted[1] if quoted[1] is not None else quoted[2]
+            else:
+                value = re.split(r"(?:^|\s+)#", value, maxsplit=1)[0].strip()
+            settings[name] = value
+        files.append(settings)
+    return files
 
 
 def completion_json(content: str) -> dict:
@@ -46,12 +78,25 @@ class GatewayClient:
 
     @classmethod
     def from_env(cls) -> "GatewayClient":
-        raw = _env("PCF_LLM_URL") or _env("MAILSEARCH_GATEWAY_URL")
-        key = _env("PCF_LLM_API_KEY") or _env("MAILSEARCH_GATEWAY_API_KEY")
-        model = (_env("PCF_LLM_MODEL") or _env("MAILSEARCH_GATEWAY_REWRITE_MODEL")
-                 or next((name.strip() for name in _env("MAILSEARCH_GATEWAY_ANSWER_MODELS").split(",") if name.strip()), ""))
+        file_settings = None
+
+        def setting(*names: str) -> str:
+            nonlocal file_settings
+            for name in names:
+                value = os.environ.get(name, "").strip()
+                if value:
+                    return value
+            if file_settings is None:
+                file_settings = _file_settings()
+            return next((settings[name] for settings in file_settings for name in names if settings.get(name)), "")
+
+        raw = setting("PCF_LLM_URL", "MAILSEARCH_GATEWAY_URL")
+        key = setting("PCF_LLM_API_KEY", "MAILSEARCH_GATEWAY_API_KEY")
+        models = setting("PCF_LLM_MODEL", "MAILSEARCH_GATEWAY_REWRITE_MODEL", "MAILSEARCH_GATEWAY_ANSWER_MODELS")
+        model = next((name.strip() for name in models.split(",") if name.strip()), "")
         if not raw or not key or not model:
-            raise GatewayError("Set PCF_LLM_URL, PCF_LLM_API_KEY, and PCF_LLM_MODEL or their MAILSEARCH_GATEWAY equivalents.")
+            raise GatewayError("Set PCF_LLM_URL, PCF_LLM_API_KEY, and PCF_LLM_MODEL in the environment or pcf-llm.env. "
+                               "MAILSEARCH_GATEWAY equivalents are also supported.")
         if any(ord(char) <= 32 or ord(char) >= 127 for char in raw):
             raise GatewayError("The gateway URL must be an HTTPS origin.")
         try:
@@ -65,8 +110,8 @@ class GatewayClient:
             raise GatewayError("The gateway URL must be an HTTPS origin or /v1/chat/completions endpoint.")
         if "\n" in key or "\r" in key:
             raise GatewayError("The gateway API key contains a line break.")
-        verify = _env("PCF_LLM_TLS_VERIFY") or _env("MAILSEARCH_GATEWAY_TLS_VERIFY") or "1"
-        ca_file = _env("PCF_LLM_CA_FILE") or _env("MAILSEARCH_GATEWAY_CA_FILE")
+        verify = setting("PCF_LLM_TLS_VERIFY", "MAILSEARCH_GATEWAY_TLS_VERIFY") or "1"
+        ca_file = setting("PCF_LLM_CA_FILE", "MAILSEARCH_GATEWAY_CA_FILE")
         if verify not in {"0", "1"} or (verify == "0" and ca_file):
             raise GatewayError("Set TLS verification to 0 or 1. A CA file requires TLS verification.")
         try:
