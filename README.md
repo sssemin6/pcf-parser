@@ -12,7 +12,7 @@ GitHub 소스 ZIP과 Windows 실행 ZIP은 같은 Windows 계정의 `%LOCALAPPDA
 
 이후 `run-pcf.cmd`를 더블클릭하면 저장된 폴더에서 JSON 추출과 LLM 검토를 시작합니다. 결과는 원본 폴더의 `parsed/`와 `feedback/`에 저장됩니다. 원본 폴더 쓰기 권한이 필요합니다. 완료되면 저장 위치와 PASS·WARN·FAIL·오류 건수를 보여주고, 키를 누르면 창이 닫힙니다.
 
-Windows에서는 `C:\.env`를 UTF-8로 저장하고 `PCF_LLM_URL`, `PCF_LLM_API_KEY`, `PCF_LLM_MODEL`을 채우면 `run-pcf.cmd`가 자동으로 읽습니다. `C:\.env`가 없으면 `pcf-llm.env.example`을 `run-pcf.cmd` 옆에 `pcf-llm.env`로 복사해 설정할 수 있습니다.
+Windows에서는 `C:\env` 또는 `C:\.env`를 UTF-8로 저장하고 `PCF_LLM_URL`, `PCF_LLM_API_KEY`, `PCF_LLM_MODEL`을 채우면 `run-pcf.cmd`가 자동으로 읽습니다. C 드라이브에 설정 파일이 없으면 `pcf-llm.env.example`을 `run-pcf.cmd` 옆에 `pcf-llm.env`로 복사해 설정할 수 있습니다.
 
 검색이나 수동 작업은 `run-pcf.cmd --menu`에서 실행합니다. 검색 DB는 `%LOCALAPPDATA%\PCF Parser\pcf.sqlite3`에 저장됩니다. PowerShell에서 `.\run-pcf.cmd --self-test`로 런타임을 점검할 수 있습니다.
 
@@ -56,15 +56,15 @@ python -m unittest discover -s tests -v
 | `PCF_LLM_TLS_VERIFY` | `MAILSEARCH_GATEWAY_TLS_VERIFY`, 기본값 `1` |
 | `PCF_LLM_CA_FILE` | `MAILSEARCH_GATEWAY_CA_FILE` |
 
-Windows에서 `C:\.env`가 있으면 게이트웨이 설정 전체를 해당 파일에서 읽습니다. URL, API 키, 모델 중 비어 있는 항목이 있으면 해당 파일을 확인하라는 오류가 표시됩니다.
+Windows에서는 `C:\.env`, `C:\env`, `C:\.env.txt`, `C:\env.txt` 순으로 검색하고, 첫 번째로 찾은 파일에서 게이트웨이 설정 전체를 읽습니다. URL, API 키, 모델 중 비어 있는 항목이 있으면 파일 이름과 필요한 항목이 오류에 표시됩니다.
 
-`C:\.env`가 없으면 기존 환경변수(onlyou 호환 변수 포함), 프로젝트 루트의 `pcf-llm.env`, 현재 작업 폴더의 `pcf-llm.env` 순으로 값을 찾습니다. 설정 파일은 `KEY=VALUE` 형식이며 `#` 주석, 빈 줄, 값 양쪽의 작은따옴표와 큰따옴표를 처리합니다. `.env`와 `pcf-llm.env`는 Git에서 제외됩니다.
+C 드라이브에 해당 설정 파일이 없으면 기존 환경변수(onlyou 호환 변수 포함), 프로젝트 루트의 `pcf-llm.env`, 현재 작업 폴더의 `pcf-llm.env` 순으로 값을 찾습니다. 설정 파일은 `KEY=VALUE` 형식이며 `#` 주석, 빈 줄, 값 양쪽의 작은따옴표와 큰따옴표를 처리합니다. 실제 설정 파일은 Git에서 제외됩니다.
 
 `PASS`·`WARN`·`FAIL`은 검토 판정이며, 명령은 파싱 실패나 검토 실행 오류가 있을 때 종료 코드 1을 반환합니다.
 
 ### 게이트웨이 TLS 인증서
 
-GitHub 소스 ZIP과 Windows 실행 ZIP에 동일한 `truststore` 모듈이 들어 있습니다. 별도 PEM을 지정하지 않은 Windows 실행에서는 이 모듈로 Windows 인증서 체인을 검증합니다. 사내 CA가 별도로 필요하면 IT에서 제공한 PEM 인증서 번들의 경로를 `C:\.env`에 지정하세요.
+GitHub 소스 ZIP과 Windows 실행 ZIP에 동일한 `truststore` 모듈이 들어 있습니다. 별도 PEM을 지정하지 않은 Windows 실행에서는 이 모듈로 Windows 인증서 체인을 검증합니다. 사내 CA가 별도로 필요하면 게이트웨이 설정 파일에 IT에서 제공한 PEM 인증서 번들의 경로를 지정하세요.
 
 ```dotenv
 PCF_LLM_TLS_VERIFY=1

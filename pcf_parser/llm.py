@@ -104,7 +104,17 @@ class GatewayClient:
 
     @classmethod
     def from_env(cls) -> "GatewayClient":
-        windows_settings = _read_settings(_WINDOWS_ENV) if _WINDOWS_ENV is not None else None
+        windows_path = None
+        windows_settings = None
+        if _WINDOWS_ENV is not None:
+            for name in (".env", "env", ".env.txt", "env.txt"):
+                candidate = _WINDOWS_ENV.with_name(name)
+                if candidate.is_dir():
+                    continue
+                windows_settings = _read_settings(candidate)
+                if windows_settings is not None:
+                    windows_path = candidate
+                    break
         file_settings = None
 
         def setting(*names: str) -> str:
@@ -124,14 +134,13 @@ class GatewayClient:
         models = setting("PCF_LLM_MODEL", "MAILSEARCH_GATEWAY_REWRITE_MODEL", "MAILSEARCH_GATEWAY_ANSWER_MODELS")
         model = next((name.strip() for name in models.split(",") if name.strip()), "")
         if not raw or not key or not model:
-            if windows_settings is not None:
+            if windows_path is not None and windows_settings is not None:
                 required = {"PCF_LLM_URL": raw, "PCF_LLM_API_KEY": key, "PCF_LLM_MODEL": model}
                 missing = ", ".join(name for name, value in required.items() if not value)
-                raise GatewayError(r"C:\.env is missing a value for " + missing + ".")
+                raise GatewayError(f"C:\\{windows_path.name} is missing a value for {missing}.")
             if _WINDOWS_ENV is not None:
-                raise GatewayError(r"C:\.env was not found. Check for a hidden .txt extension and save it as "
-                                   r"C:\.env, or set PCF_LLM_URL, PCF_LLM_API_KEY, and PCF_LLM_MODEL "
-                                   "in the environment or pcf-llm.env.")
+                raise GatewayError(r"No gateway configuration file found at C:\.env, C:\env, C:\.env.txt or C:\env.txt. "
+                                   r"Save the settings to C:\env or to pcf-llm.env next to run-pcf.cmd.")
             raise GatewayError("Set PCF_LLM_URL, PCF_LLM_API_KEY, and PCF_LLM_MODEL in the environment or pcf-llm.env. "
                                "MAILSEARCH_GATEWAY equivalents are also supported.")
         if any(ord(char) <= 32 or ord(char) >= 127 for char in raw):
@@ -181,7 +190,8 @@ class GatewayClient:
             raise GatewayError(
                 f"TLS certificate verification failed for {self.host}: {reason}. "
                 "Check the gateway certificate and its trust chain. For a company CA, set "
-                r"PCF_LLM_CA_FILE in C:\.env to the approved PEM CA bundle, or use your OS trusted certificate store."
+                "PCF_LLM_CA_FILE in your gateway configuration to the approved PEM CA bundle, "
+                "or use your OS trusted certificate store."
             ) from None
         except (OSError, http.client.HTTPException, ValueError) as exc:
             raise GatewayError(f"LLM gateway request failed ({type(exc).__name__}).") from None

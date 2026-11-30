@@ -473,6 +473,7 @@ class ParserTest(unittest.TestCase):
 
     def test_gateway_uses_windows_root_env_as_one_configuration(self):
         root_env = self.root / ".env"
+        (self.root / "env").write_text("PCF_LLM_URL=https://text.example.test\n", encoding="utf-8")
         root_env.write_text(
             "# Windows root configuration\nPCF_LLM_URL=https://root.example.test\n"
             "PCF_LLM_API_KEY='root-test-key'\nPCF_LLM_MODEL=root-model\nPCF_LLM_TLS_VERIFY=1\n",
@@ -499,15 +500,36 @@ class ParserTest(unittest.TestCase):
             GatewayClient.from_env()
         self.assertNotIn("other-test-key", str(result.exception))
 
-    def test_gateway_reports_missing_windows_root_env_and_hidden_extension(self):
+    def test_gateway_uses_windows_root_env_without_dot_or_with_hidden_extension(self):
         root_env = self.root / ".env"
-        (self.root / ".env.txt").write_text("PCF_LLM_API_KEY=ignore-test-key\n", encoding="utf-8")
         with (patch("pcf_parser.llm._WINDOWS_ENV", root_env),
+              patch("pcf_parser.llm._file_settings", side_effect=AssertionError("Unexpected project fallback")),
+              patch.dict(os.environ, {}, clear=True)):
+            for name in ("env", ".env.txt", "env.txt"):
+                with self.subTest(name=name):
+                    settings = self.root / name
+                    try:
+                        settings.write_text("PCF_LLM_URL=https://text.example.test\n"
+                                            "PCF_LLM_API_KEY=text-test-key\nPCF_LLM_MODEL=text-model\n",
+                                            encoding="utf-8-sig")
+                        client = GatewayClient.from_env()
+                        self.assertEqual((client.host, client.key, client.model),
+                                         ("text.example.test", "text-test-key", "text-model"))
+                        settings.write_text("PCF_LLM_URL=https://text.example.test\nPCF_LLM_MODEL=text-model\n",
+                                            encoding="utf-8")
+                        with self.assertRaises(GatewayError) as raised:
+                            GatewayClient.from_env()
+                        self.assertEqual(str(raised.exception), f"C:\\{name} is missing a value for PCF_LLM_API_KEY.")
+                    finally:
+                        settings.unlink(missing_ok=True)
+
+    def test_gateway_reports_missing_windows_root_config_files(self):
+        (self.root / "env").mkdir()
+        with (patch("pcf_parser.llm._WINDOWS_ENV", self.root / ".env"),
               patch("pcf_parser.llm._file_settings", return_value=[]),
               patch.dict(os.environ, {}, clear=True),
-              self.assertRaisesRegex(GatewayError, r"C:\\\.env was not found.*hidden \.txt extension") as result):
+              self.assertRaisesRegex(GatewayError, r"No gateway configuration file found at .*C:\\env.*run-pcf\.cmd")):
             GatewayClient.from_env()
-        self.assertNotIn("ignore-test-key", str(result.exception))
 
     def test_windows_gateway_uses_native_tls_verification_by_default(self):
         create_native_context = Mock()
