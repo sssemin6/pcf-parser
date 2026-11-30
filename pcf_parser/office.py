@@ -7,6 +7,8 @@ from xml.etree import ElementTree
 from zipfile import ZipFile
 
 from docx import Document as open_word
+from docx.opc.constants import RELATIONSHIP_TYPE
+from docx.oxml.ns import qn
 from docx.table import _Cell
 from openpyxl.reader.excel import ExcelReader
 from openpyxl.worksheet.worksheet import Worksheet
@@ -19,6 +21,7 @@ class Cell:
     has_image: bool = False
     attachments: tuple[str, ...] = ()
     checked: bool | None = None
+    number_label: str = ""
 
 
 @dataclass
@@ -68,7 +71,8 @@ def _target(part: str, relation: ElementTree.Element | None) -> str:
 def _anchor(node: ElementTree.Element) -> tuple[int, int] | None:
     start = node.find(".//{*}from")
     if start is not None:
-        row, column = start.findtext("{*}row", ""), start.findtext("{*}col", "")
+        row = next((child.text or "" for child in start if child.tag.rsplit("}", 1)[-1].lower() == "row"), "")
+        column = next((child.text or "" for child in start if child.tag.rsplit("}", 1)[-1].lower() == "col"), "")
         if row.isdecimal() and column.isdecimal():
             return int(row), int(column)
     return None
@@ -178,7 +182,7 @@ def _excel_table(sheet: Worksheet, embeddings: dict[tuple[int, int], list[str]],
     merged_ranges = tuple(sheet.merged_cells.ranges)
     for (row, col), (checked, linked) in controls.items():
         match = re.fullmatch(r"(?:(?P<sheet>[^!]+)!)?\$?([A-Z]{1,3})\$?([1-9][0-9]*)", linked, re.I)
-        if match and (not match["sheet"] or match["sheet"].strip("'") == sheet.title):
+        if checked is None and match and (not match["sheet"] or match["sheet"].strip("'") == sheet.title):
             value = sheet[f"{match[2]}{match[3]}"].value
             if isinstance(value, (bool, int)) and value in (0, 1):
                 checked = bool(value)
@@ -245,8 +249,91 @@ def read_excel(path: Path) -> list[Table]:
             reader.archive.close()
 
 
+def _word_numbering(document) -> dict:
+    try:
+        root = document.part.part_related_by(RELATIONSHIP_TYPE.NUMBERING).element
+    except KeyError:
+        return {}
+    w = qn
+    abstract = {node.get(w("w:abstractNumId")): node for node in root.findall(w("w:abstractNum"))}
+    lists = {}
+    for node in root.findall(w("w:num")):
+        definition = None
+        ref = node.find(w("w:abstractNumId"))
+        if ref is not None:
+            definition = abstract.get(ref.get(w("w:val")))
+        if definition is None:
+            continue
+        levels = definition.findall(w("w:lvl"))
+        if len(levels) != 1 or levels[0].get(w("w:ilvl")) != "0":
+            continue
+        override = next((item for item in node.findall(w("w:lvlOverride")) if item.get(w("w:ilvl")) == "0"), None)
+        level = override.find(w("w:lvl")) if override is not None else None
+        if level is None:
+            level = levels[0]
+        fmt, label = level.find(w("w:numFmt")), level.find(w("w:lvlText"))
+        if fmt is None or label is None or fmt.get(w("w:val")) != "decimal":
+            continue
+        pattern = label.get(w("w:val"), "")
+        if not re.fullmatch(r"%1[.)]?", pattern):
+            continue
+        start = override.find(w("w:startOverride")) if override is not None else None
+        if start is None:
+            start = level.find(w("w:start"))
+        if start is not None and (value := start.get(w("w:val"), "")).isdecimal():
+            lists[node.get(w("w:numId"))] = int(value), pattern
+    style_numbers = {}
+    if lists:
+        styles = document.styles.element
+        for style in styles.findall(w("w:style")):
+            style_id = style.get(w("w:styleId"))
+            derived = style.find(w("w:basedOn"))
+            properties = style.find(f"{w('w:pPr')}/{w('w:numPr')}")
+            style_numbers[style_id] = properties, derived.get(w("w:val")) if derived is not None else None
+    numbers = {}
+    for paragraph in document.element.body.xpath(".//w:p"):
+        tc = next(iter(paragraph.iterancestors(w("w:tc"))), None)
+        if tc is not None and tc.vMerge == "continue":
+            continue
+        number = paragraph.find(f"{w('w:pPr')}/{w('w:numPr')}")
+        if number is None:
+            style = paragraph.find(f"{w('w:pPr')}/{w('w:pStyle')}")
+            style_id = style.get(w("w:val")) if style is not None else None
+            visited = set()
+            while style_id in style_numbers and style_id not in visited:
+                visited.add(style_id)
+                number, style_id = style_numbers[style_id]
+                if number is not None:
+                    break
+        if number is None:
+            continue
+        level, num_id = number.find(w("w:ilvl")), number.find(w("w:numId"))
+        if num_id is None or (level is not None and level.get(w("w:val")) != "0"):
+            continue
+        key = num_id.get(w("w:val"))
+        if key in lists:
+            value, pattern = lists[key]
+            numbers[paragraph] = pattern.replace("%1", str(value))
+            lists[key] = value + 1, pattern
+    return numbers
+
+
+def _word_number_label(node, numbers: dict) -> str:
+    labels = []
+    for paragraph in node.xpath("./w:p | ./w:sdt/w:sdtContent/w:p"):
+        if paragraph in numbers:
+            labels.append(numbers[paragraph])
+        elif paragraph.xpath(".//w:fldSimple | .//w:fldChar"):
+            # Read the last displayed result that Word saved, not the field instruction.
+            result = "".join(run.text or "" for run in paragraph.xpath(".//w:t")).strip()
+            if result:
+                labels.append(result)
+    return labels[0] if len(labels) == 1 else ""
+
+
 def read_word(path: Path) -> list[Table]:
     document = open_word(path)
+    numbers = _word_numbering(document)
     tables = []
     for index, table in enumerate(document.tables, start=1):
         result = Table(f"Table {index}", {})
@@ -280,13 +367,14 @@ def read_word(path: Path) -> list[Table]:
                                                "unresolved image reference")
                 files = tuple(dict.fromkeys((*_filenames(text), *embedded, *image_refs)))
                 image = bool(image_refs)
-                cell = Cell(text, (row_index, column), image, files)
+                number_label = _word_number_label(node, numbers) if not text else ""
+                cell = Cell(text, (row_index, column), image, files, number_label=number_label)
                 start = previous.get(column) if node.vMerge == "continue" else None
                 if start is not None and result.merge_ranges[start.origin][1] != column + node.grid_span - 1:
                     start = None
                 if start is not None:
                     result.merge_ranges[start.origin] = (row_index, column + node.grid_span - 1)
-                    if not (text or image or files):
+                    if not (text or image or files or number_label):
                         cell = start
                 elif node.vMerge == "restart":
                     result.merge_ranges[cell.origin] = (row_index, column + node.grid_span - 1)

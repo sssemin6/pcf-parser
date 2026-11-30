@@ -511,6 +511,85 @@ class ParserTest(unittest.TestCase):
         metadata = parse_document(self.docx).metadata
         self.assertEqual((metadata["rev_no"], metadata["comment_rev"]), ("12", "100"))
 
+    def test_word_restores_cached_and_numbered_cells_and_keeps_unnumbered_merge_blocks(self):
+        from docx.oxml import OxmlElement
+        from docx.oxml.ns import qn
+
+        word = make_word()
+        table = word.add_table(rows=0, cols=4)
+        rows = [_HEADERS, ("", "List anchor", "", ""), ("", "List continuation", "", ""),
+                ("", "", "Unknown first block", ""), ("", "", "Attachment: evidence.pdf", ""),
+                ("", "Unknown second block", "", ""), ("", "Unknown continuation", "", ""),
+                ("", "", "Outside merge", ""), ("", "Field result", "", ""),
+                ("", "Uncached field", "", "")]
+        for values in rows:
+            for cell, value in zip(table.add_row().cells, values):
+                cell.text = value
+        for start in (1, 3, 5):
+            table.cell(start, 0).merge(table.cell(start + 1, 0))
+        numbering = word.part.numbering_part.element
+        definition = numbering.add_abstractNum() if hasattr(numbering, "add_abstractNum") else OxmlElement("w:abstractNum")
+        definition.set(qn("w:abstractNumId"), "100")
+        level = OxmlElement("w:lvl")
+        level.set(qn("w:ilvl"), "0")
+        for name, value in (("start", "2"), ("numFmt", "decimal"), ("lvlText", "%1.")):
+            prop = OxmlElement(f"w:{name}")
+            prop.set(qn("w:val"), value)
+            level.append(prop)
+        definition.append(level)
+        if definition.getparent() is None:
+            numbering.append(definition)
+        num = numbering.add_num(100)
+        props = table.cell(1, 0).paragraphs[0]._p.get_or_add_pPr().get_or_add_numPr()
+        props.get_or_add_ilvl().val = 0
+        props.get_or_add_numId().val = num.numId
+        for row, result in ((8, "5"), (9, "")):
+            field = OxmlElement("w:fldSimple")
+            field.set(qn("w:instr"), "SEQ Comment")
+            if result:
+                run = OxmlElement("w:r")
+                text = OxmlElement("w:t")
+                text.text = result
+                run.append(text)
+                field.append(run)
+            table.cell(row, 0).paragraphs[0]._p.append(field)
+        word.save(self.docx)
+        document = parse_document(self.docx)
+        self.assertEqual([thread.comment_no for thread in document.threads], ["2.", "5"])
+        self.assertEqual([thread.source_rows for thread in document.threads], [[2, 3], [9]])
+        self.assertEqual([row["block_start_row"] for row in document.unassigned_rows], [4, 4, 6, 6, 8, 10])
+        self.assertEqual(document.unassigned_rows[1]["attachments"], ["evidence.pdf"])
+        all_rows = [row for thread in document.threads for row in thread.source_rows]
+        all_rows.extend(row["row"] for row in document.unassigned_rows)
+        self.assertEqual(sorted(all_rows), list(range(2, 11)))
+
+    def test_review_separates_unverified_values_and_ignores_printed_thread_count_difference(self):
+        from pcf_parser.review import _normalize_review
+
+        parsed = {
+            "metadata": {"approval_status": None, "total": 2, "open": None},
+            "raw_preview": [{"source": "PCF", "rows": [
+                {"row": 1, "cells": [{"columns": [1], "text": "Approved", "checked": False}]},
+                {"row": 2, "cells": [{"columns": [1], "text": "Open: 0"}]},
+            ]}],
+        }
+        issue = {"pattern": "missing_approval_status", "detail": "승인 추정",
+                 "field": "approval_status", "evidence": {"source": "PCF", "row": 1}}
+        count = {"pattern": "printed_total_vs_threads", "detail": "2와 스레드 수가 다름"}
+        report = {"verdict": "WARN", "metadata_issues": [issue], "thread_issues": [count],
+                  "parser_fix_suggestions": ["무근거 수정"]}
+        normalized = _normalize_review(report, parsed)
+        self.assertEqual(normalized["verdict"], "PASS")
+        self.assertEqual(normalized["metadata_issues"], [])
+        self.assertEqual(normalized["thread_issues"], [])
+        self.assertEqual(normalized["parser_fix_suggestions"], [])
+        self.assertEqual(normalized["source_checks"], [{"pattern": "missing_approval_status", "detail": "승인 추정"}])
+        report["metadata_issues"].append({"pattern": "missing_open_count", "detail": "0이 누락됨",
+                                          "field": "open", "evidence": {"source": "PCF", "row": 2}})
+        normalized = _normalize_review(report, parsed)
+        self.assertEqual(normalized["verdict"], "WARN")
+        self.assertEqual(normalized["metadata_issues"][0]["pattern"], "missing_open_count")
+
     def test_excel_history_revision_quoted_reply_and_merged_initials(self):
         workbook = Workbook()
         sheet = workbook.active
@@ -854,7 +933,7 @@ class ParserTest(unittest.TestCase):
             self.assertEqual(main(["parse", str(self.root), "--out", str(parsed)]), 0)
             cached_path = parsed / "example.xlsx.json"
             legacy = json.loads(cached_path.read_text(encoding="utf-8"))
-            legacy["schema_version"] = 7
+            legacy["schema_version"] = 8
             legacy["metadata"]["hull_no"] = None
             cached_path.write_text(json.dumps(legacy), encoding="utf-8")
             self.assertEqual(main(["parse", str(self.root), "--out", str(parsed)]), 0)

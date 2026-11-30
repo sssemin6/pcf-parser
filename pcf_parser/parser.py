@@ -156,7 +156,6 @@ def _metadata(table: Table, *, preserve_hull_spacing: bool = False) -> dict[str,
                     value = hull_value if preserve_hull_spacing else re.sub(r"\s*([./-])\s*", r"\1", hull_value)
                     found.setdefault("hull_no", value)
                 if not ship_fallback:
-                    below = table.rows.get(index + 1, {})
                     description.extend(
                         line for c in sorted(below) if c >= column and below[c].origin != cell.origin
                         for line in below[c].text.splitlines()
@@ -184,10 +183,10 @@ def _metadata(table: Table, *, preserve_hull_spacing: bool = False) -> dict[str,
                 elif is_label:
                     neighbor = _right_cell(cells, position).text
                     if field_name == "rev_no":
-                        below = table.rows.get(index + 1, {}).get(column, _EMPTY)
+                        lower_cell = below.get(column, _EMPTY)
                         candidates = [neighbor.strip()]
-                        if below.origin != cell.origin and not _headers(table.rows.get(index + 1, {})):
-                            candidates.append(below.text.strip())
+                        if lower_cell.origin != cell.origin:
+                            candidates.append(lower_cell.text.strip())
                         for value in candidates:
                             normalized = _normalize(value)
                             if (_REV_VALUE.fullmatch(value) and not _METADATA_LABEL.match(value)
@@ -398,7 +397,7 @@ def _round_subcolumns(table: Table) -> dict[int, set[str]]:
 
 def _word_number_cell(table: Table, index: int, column: int) -> Cell:
     cell = table.rows[index].get(column, _EMPTY)
-    if cell.origin is not None and cell.origin == (index, column) and cell.text:
+    if cell.origin is not None and cell.origin == (index, column) and (cell.text or cell.number_label):
         return cell
     origin = table.merge_origins.get((index, column))
     if origin is None or origin[1] != column:
@@ -444,7 +443,7 @@ def _parse_table(table: Table, *, strict_number_span: bool) -> tuple[list[Thread
         number_cells = (_word_number_cell(table, index, columns["number"][0]),) if strict_number_span else (
             _row_cells(row, columns["number"])
         )
-        number = " ".join(cell.text for cell in number_cells if cell.text)
+        number = " ".join(cell.text or cell.number_label for cell in number_cells if cell.text or cell.number_label)
         if _normalize(number).rstrip(". )") in _RESERVED_NUMBERS:
             current = None
             continue
@@ -477,6 +476,9 @@ def _parse_table(table: Table, *, strict_number_span: bool) -> tuple[list[Thread
             left = _side_parts(buyer, seen, split_columns=buyer_split)
             right = _side_parts(builder, seen, split_columns=builder_split)
             if left or right:
+                block_origin = table.merge_origins.get((index, columns["number"][0]))
+                if strict_number_span and block_origin is not None and not number:
+                    reason = "unnumbered merged comment block"
                 warnings.append(f"{table.name}, row {index + 1}: {reason}")
                 unassigned.append({"source": table.name, "row": index + 1, "reason": reason,
                                    "buyer_comment": left[0].text if left else "",
@@ -484,6 +486,8 @@ def _parse_table(table: Table, *, strict_number_span: bool) -> tuple[list[Thread
                                    "has_image": any(part.has_image for part in left + right),
                                    "attachments": list(dict.fromkeys(name for part in left + right
                                                                       for name in part.attachments))})
+                if strict_number_span:
+                    unassigned[-1]["block_start_row"] = block_origin[0] + 1 if block_origin else index + 1
             continue
         if status:
             current.thread.raw_status = status
@@ -521,11 +525,13 @@ def _raw_preview(tables: list[Table], accepted: list[Table]) -> list[dict]:
             cells = []
             columns = tuple(sorted(row)[:20])
             for cell in _row_cells(row, columns):
-                if not (cell.text or cell.has_image or cell.attachments):
+                if not (cell.text or cell.has_image or cell.attachments or cell.checked is not None):
                     continue
                 span = [column + 1 for column in columns if row[column].origin == cell.origin]
                 cells.append({"columns": span, "text": cell.text[:160], "has_image": cell.has_image,
                               "attachments": [name[:80] for name in cell.attachments[:3]]})
+                if cell.checked is not None:
+                    cells[-1]["checked"] = cell.checked
                 remaining -= 1
                 if not remaining:
                     break

@@ -12,7 +12,7 @@ from .parser import ParseError, parse_document
 
 
 PARSE_REPORT = "_parse_report.json"
-_FORMAT_VERSION = 8
+_FORMAT_VERSION = 9
 
 
 def read_json(path: Path):
