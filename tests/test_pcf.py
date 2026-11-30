@@ -451,14 +451,15 @@ class ParserTest(unittest.TestCase):
 
     def test_word_number_merge_stops_at_next_anchor_and_orphans_are_preserved(self):
         word = make_word()
-        cover = word.add_table(rows=3, cols=2)
+        cover = word.add_table(rows=4, cols=2)
         cover.cell(0, 0).text = "Hull No.: H44 / H45\nLNG carrier"
         cover.cell(1, 0).text = "Approved with comments"
         cover.cell(1, 1).text = "☑"
         cover.cell(2, 0).text = "Rev. No. 100"
         cover.cell(2, 1).text = "Total: 2"
+        cover.cell(3, 0).text = "Open: 0"
         body = word.add_table(rows=0, cols=4)
-        rows = [("Open: 0", "", "", ""), _HEADERS, ("", "", "Unassigned opening reply", ""),
+        rows = [("REV.", "ORG.", "", ""), _HEADERS, ("", "", "Unassigned opening reply", ""),
                 ("1", "First", "Acknowledged", "CLOSED"), ("", "Merged continuation", "", ""),
                 ("", "", "Out of range", ""), ("2", "Second", "", ""),
                 ("3", "Third", "", ""), ("4", "Fourth", "", ""), ("5", "Fifth", "", "")]
@@ -466,8 +467,9 @@ class ParserTest(unittest.TestCase):
             for cell, value in zip(body.add_row().cells, values):
                 cell.text = value
         body.cell(3, 0).merge(body.cell(4, 0))
-        other = word.add_table(rows=2, cols=5)
-        for row, values in zip(other.rows, ((*_HEADERS, "Initial"), ("1", "Other table", "", "", "AB/CD"))):
+        other = word.add_table(rows=3, cols=5)
+        for row, values in zip(other.rows, (("REV. 100", "", "", "", ""), (*_HEADERS, "Initial"),
+                                           ("1", "Other table", "", "", "AB/CD"))):
             for cell, value in zip(row.cells, values):
                 cell.text = value
         word.save(self.docx)
@@ -483,8 +485,17 @@ class ParserTest(unittest.TestCase):
         self.assertEqual([row["row"] for row in document.unassigned_rows], [3, 6])
         self.assertTrue(all(f"Table 2, row {row}: comment number missing" in document.warnings for row in (3, 6)))
         self.assertEqual(document.metadata, {"hull_no": "H44 / H45", "ship_type": "LNG carrier", "rev_no": "100",
-                                           "approval_status": "Approved with comments", "total": "2",
-                                           "open": "0", "comment_party": "Buyer"})
+                                           "approval_status": "Approved with comments", "total": 2,
+                                           "open": 0, "comment_party": "Buyer", "comment_rev": "100"})
+        assigned = [row for thread in document.threads if thread.source == "Table 2" for row in thread.source_rows]
+        unassigned = [row["row"] for row in document.unassigned_rows]
+        self.assertEqual(sorted(assigned + unassigned), list(range(3, 11)))
+        self.assertTrue(set(assigned).isdisjoint(unassigned))
+        self.assertEqual([row["reason"] for row in document.unassigned_rows], ["comment number missing"] * 2)
+        cover.cell(2, 0).text = "Rev. No. 12"
+        word.save(self.docx)
+        metadata = parse_document(self.docx).metadata
+        self.assertEqual((metadata["rev_no"], metadata["comment_rev"]), ("12", "100"))
 
     def test_excel_history_revision_quoted_reply_and_merged_initials(self):
         workbook = Workbook()
@@ -527,6 +538,87 @@ class ParserTest(unittest.TestCase):
             {"source": sheet.title, "row": 5, "buyer_ref_no": "B-002", "buyer_date": "2026-10-03",
              "builder_ref_no": "Y-009", "builder_date": "2026-10-04"},
         ])
+
+    def test_excel_filters_empty_blocks_and_scopes_duplicate_numbers_by_revision(self):
+        workbook = Workbook()
+        sheet = workbook.active
+        header = ("No.", "Buyer Comment", None, "Builder Reply", None, "Status")
+
+        def start_block():
+            sheet.append(header)
+            row = sheet.max_row
+            sheet.merge_cells(start_row=row, start_column=2, end_row=row, end_column=3)
+            sheet.merge_cells(start_row=row, start_column=4, end_row=row, end_column=5)
+
+        sheet.append(["REV", "000"])
+        start_block()
+        for number in range(1, 17):
+            sheet.append([number, "1st", f"Request {number}", "1st", "Answer"])
+        sheet.append([None, "2nd", None, "2nd"])
+        sheet.add_image(ExcelImage(_picture()), f"E{sheet.max_row}")
+        start_block()
+        for number in range(1, 4):
+            sheet.append([number, "1st", None, "2nd", None, "CLOSED"])
+        sheet.append([None, "Round placeholder"])
+        sheet.append([1, "2nd", "Real repeat", "2nd", "Answer"])
+        sheet.append(["REV", "001"])
+        start_block()
+        sheet.append([1, "1st", "New revision", "1st", "Answer"])
+        workbook.save(self.xlsx)
+        workbook.close()
+        document = parse_document(self.xlsx)
+        self.assertEqual([thread.comment_no for thread in document.threads], [str(n) for n in range(1, 17)] + ["1", "1"])
+        self.assertEqual([turn.round_label for turn in document.threads[15].turns], ["1st", "2nd"])
+        self.assertTrue(document.threads[15].turns[1].has_image)
+        duplicates = [warning for warning in document.warnings if "duplicate comment number" in warning]
+        self.assertEqual(len(duplicates), 1)
+        self.assertIn("duplicate comment number 1 in REV 000", duplicates[0])
+        self.assertEqual(document.unassigned_rows, [])
+
+    def test_excel_drawing_status_controls_and_count_formula_cache(self):
+        from xml.etree import ElementTree
+
+        original = self.root / "control.xlsx"
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.append(["Drawing Status", "Approved", None, "Revised drawing required"])
+        sheet.append(["Total", "Open"])
+        sheet.append(["=0", "=0"])
+        sheet.append(_HEADERS)
+        sheet.append([1, "Comment", "Reply", "CLOSED"])
+        workbook.save(original)
+        workbook.close()
+        sheet_ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+        rel_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+        pkg_ns = "http://schemas.openxmlformats.org/package/2006/relationships"
+        for checked in (True, False, None):
+            with self.subTest(checked=checked):
+                with ZipFile(original) as old, ZipFile(self.xlsx, "w") as new:
+                    for path in old.namelist():
+                        data = old.read(path)
+                        if path == "xl/worksheets/sheet1.xml":
+                            root = ElementTree.fromstring(data)
+                            formula_cache = root.find(f".//{{{sheet_ns}}}c[@r='B3']/{{{sheet_ns}}}v")
+                            formula_cache.text = "0"
+                            ElementTree.SubElement(root, f"{{{sheet_ns}}}legacyDrawing", {f"{{{rel_ns}}}id": "box"})
+                            data = ElementTree.tostring(root)
+                        new.writestr(path, data)
+                    new.writestr("xl/worksheets/_rels/sheet1.xml.rels",
+                                 f'<Relationships xmlns="{pkg_ns}"><Relationship Id="box" '
+                                 f'Type="{rel_ns}/vmlDrawing" Target="../drawings/status.vml"/></Relationships>')
+                    state = "" if checked is None else f"<x:Checked>{int(checked)}</x:Checked>"
+                    new.writestr("xl/drawings/status.vml",
+                                 '<xml xmlns:x="urn:schemas-microsoft-com:office:excel">'
+                                 f'<x:ClientData ObjectType="Checkbox"><x:Row>0</x:Row><x:Column>2</x:Column>'
+                                 f'{state}</x:ClientData></xml>')
+                with redirect_stdout(StringIO()):
+                    self.assertEqual(main(["parse", str(self.root), "--out", str(self.root / "parsed"), "--force"]), 0)
+                parsed = json.loads((self.root / "parsed" / "example.xlsx.json").read_text(encoding="utf-8"))
+                self.assertEqual(parsed["metadata"]["approval_status"], "Approved" if checked else None)
+                self.assertIsNone(parsed["metadata"]["total"])
+                self.assertEqual(parsed["metadata"]["open"], 0)
+                self.assertIsInstance(parsed["metadata"]["open"], int)
+                self.assertEqual(parsed["threads"][0]["raw_status"], "CLOSED")
 
     def test_word_unresolved_image_reference_warns_without_claiming_an_image(self):
         from docx.oxml.ns import qn
@@ -634,7 +726,7 @@ class ParserTest(unittest.TestCase):
             self.assertEqual(main(["parse", str(self.root), "--out", str(parsed)]), 0)
             cached_path = parsed / "example.xlsx.json"
             legacy = json.loads(cached_path.read_text(encoding="utf-8"))
-            legacy["schema_version"] = 4
+            legacy["schema_version"] = 5
             legacy["metadata"]["hull_no"] = None
             cached_path.write_text(json.dumps(legacy), encoding="utf-8")
             self.assertEqual(main(["parse", str(self.root), "--out", str(parsed)]), 0)

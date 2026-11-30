@@ -17,8 +17,8 @@ _METADATA = {
     "plan_title": r"(?:plan|drawing)\s*title",
     "plan_no": r"(?:plan|drawing)\s*(?:no\.?|number)",
     "comment_party": r"comment\s*party",
-    "total": r"total",
-    "open": r"open",
+    "total": r"total(?:\s+comments?)?",
+    "open": r"open(?:\s+comments?)?",
 }
 _COLUMN = {
     "number": r"(?:(?:comment|item)\s+)?(?:no\.?|number)|item|#",
@@ -83,28 +83,61 @@ def _ship_description(lines: list[str]) -> str:
     return ""
 
 
-def _metadata(table: Table, *, preserve_hull_spacing: bool = False) -> dict[str, str]:
-    found: dict[str, str] = {}
+def _comment_revision(row: dict[int, Cell], below: dict[int, Cell]) -> str:
+    cells = sorted(row.items())
+    for position, (column, cell) in enumerate(cells):
+        if match := re.fullmatch(r"rev\.?\s*(?:[:：]\s*|\s+)([0-9]+)", cell.text, re.I):
+            return match[1]
+        if re.fullmatch(r"rev\.?", _normalize(cell.text), re.I):
+            right = _right_cell(cells, position)
+            for candidate in (right, below.get(column, _EMPTY)):
+                if candidate.origin != cell.origin and candidate.text.isdecimal():
+                    return candidate.text
+    return ""
+
+
+def _approval_choices(row: dict[int, Cell]) -> set[str]:
+    choices = set()
+    for cell in _row_cells(row, tuple(row)):
+        text = _normalize(cell.text)
+        for mark in _CHECK:
+            if text.startswith(mark + " ") or text.endswith(" " + mark):
+                label = text.removeprefix(mark + " ").removesuffix(" " + mark)
+                if label in _APPROVAL:
+                    choices.add(_APPROVAL[label])
+        if text not in _APPROVAL:
+            continue
+        span = [c for c, value in row.items() if value.origin == cell.origin]
+        marks = [cell, row.get(min(span) - 1, _EMPTY), row.get(max(span) + 1, _EMPTY)]
+        if any(mark.checked is True or (mark.checked is None and _normalize(mark.text) in _CHECK) for mark in marks):
+            choices.add(_APPROVAL[text])
+    return choices
+
+
+def _count(text: str) -> int | None:
+    if re.fullmatch(r"[0-9]+(?:\.0+)?", text):
+        return int(text.split(".")[0])
+    return None
+
+
+def _metadata(table: Table, *, preserve_hull_spacing: bool = False) -> dict[str, str | int]:
+    found: dict[str, str | int] = {}
     ship_fallback = ""
-    checked_approval = ""
+    approval_choices: set[str] = set()
     for index, row in sorted(table.rows.items()):
         if _headers(row):
             break
+        below = table.rows.get(index + 1, {})
+        if _headers(below):
+            below = {}
+        if revision := _comment_revision(row, below):
+            found.setdefault("comment_rev", revision)
+        approval_choices.update(_approval_choices(row))
         cells = list(sorted(row.items()))
         for position, (column, cell) in enumerate(cells):
             if not cell.text:
                 continue
             text = cell.text.strip()
-            if (revision := re.fullmatch(r"rev\.?\s*(?:[:：]\s*|\s+)([0-9]+)", text, re.I)):
-                found.setdefault("comment_rev", revision[1])
-            elif re.fullmatch(r"rev\.?", text, re.I):
-                revision = _right_cell(cells, position).text
-                if not revision:
-                    below = table.rows.get(index + 1, {})
-                    if not _headers(below):
-                        revision = below.get(column, _EMPTY).text
-                if revision.isdecimal():
-                    found.setdefault("comment_rev", revision)
             hull = _HULL_INLINE.search(text)
             if hull:
                 hull_value = hull["value"] or ""
@@ -129,19 +162,6 @@ def _metadata(table: Table, *, preserve_hull_spacing: bool = False) -> dict[str,
                         for line in below[c].text.splitlines()
                     )
                     ship_fallback = _ship_description(description)
-            normalized = _normalize(cell.text)
-            for mark in sorted(_CHECK):
-                if normalized.startswith(mark + " ") or normalized.endswith(" " + mark):
-                    label = normalized.removeprefix(mark + " ").removesuffix(" " + mark)
-                    if label in _APPROVAL:
-                        checked_approval = checked_approval or _APPROVAL[label]
-                        break
-            approval = _APPROVAL.get(normalized)
-            if approval and not checked_approval:
-                # A merged label may occupy multiple columns before the checkbox.
-                span = [c for c, value in cells if value.origin == cell.origin]
-                if any(_normalize(row.get(c, _EMPTY).text) in _CHECK for c in (min(span) - 1, max(span) + 1)):
-                    checked_approval = approval
             for field_name, pattern in _METADATA.items():
                 if field_name in found or field_name in {"hull_no", "approval_status"}:
                     continue
@@ -150,15 +170,17 @@ def _metadata(table: Table, *, preserve_hull_spacing: bool = False) -> dict[str,
                 if field_name == "rev_no" and re.match(r"^rev\.?(?=\s*[:：]|\s+[0-9]|$)", text, re.I):
                     continue
                 if not match and not is_label and field_name in {"total", "open"}:
-                    match = re.fullmatch(rf"{pattern}(?:\s*=\s*|\s+)([0-9]+)", text, re.I)
+                    match = re.fullmatch(rf"{pattern}(?:\s*=\s*|\s+)([0-9]+(?:\.0+)?)", text, re.I)
                 if not match and not is_label and field_name == "rev_no":
                     match = re.fullmatch(rf"(?:{pattern})\s+([A-Z0-9][A-Z0-9./-]*)", text, re.I)
                 if not match and not is_label and field_name == "ship_type":
                     match = _SHIP_LABEL_VALUE.fullmatch(text)
                 if match:
                     value = match[1].strip()
-                    if field_name not in {"total", "open"} or value.isdecimal():
+                    if field_name not in {"total", "open"}:
                         found[field_name] = value
+                    elif (count := _count(value)) is not None:
+                        found[field_name] = count
                 elif is_label:
                     neighbor = _right_cell(cells, position).text
                     if field_name == "rev_no":
@@ -174,14 +196,17 @@ def _metadata(table: Table, *, preserve_hull_spacing: bool = False) -> dict[str,
                                 found[field_name] = value
                                 break
                     elif field_name in {"total", "open"}:
-                        if neighbor.isdecimal():
-                            found[field_name] = neighbor
+                        lower_cell = below.get(column, _EMPTY)
+                        for value in (neighbor, lower_cell.text if lower_cell.origin != cell.origin else ""):
+                            if (count := _count(value)) is not None:
+                                found[field_name] = count
+                                break
                     elif neighbor and not _METADATA_LABEL.match(neighbor.strip()):
                         found[field_name] = neighbor
     if ship_fallback:
         found.setdefault("ship_type", ship_fallback)
-    if checked_approval:
-        found["approval_status"] = checked_approval
+    if len(approval_choices) == 1:
+        found["approval_status"] = approval_choices.pop()
     return found
 
 
@@ -252,9 +277,11 @@ class _Part:
 
 def _side_parts(cells: list[Cell], seen: set[object], *, split_columns: bool) -> list[_Part]:
     label = ""
-    if split_columns and cells and (marker := _ROUND.fullmatch(cells[0].text)):
-        label = marker["label"].casefold()
+    if split_columns and cells:
         first = cells[0]
+        marker = _ROUND.fullmatch(first.text)
+        if marker:
+            label = marker["label"].casefold()
         cells = [Cell(origin=first.origin, has_image=first.has_image, attachments=first.attachments), *cells[1:]]
     contents = []
     for cell in cells:
@@ -334,7 +361,7 @@ class _ThreadState:
         self.thread.turns.append(turn)
 
     def add(self, buyer: list[Cell], builder: list[Cell], round_label: str, *,
-            buyer_split: bool, builder_split: bool) -> bool:
+            buyer_split: bool, builder_split: bool) -> tuple[bool, bool]:
         left_parts = _side_parts(buyer, self.seen, split_columns=buyer_split)
         right_parts = _side_parts(builder, self.seen, split_columns=builder_split)
         pairs = _join_parts(left_parts, right_parts)
@@ -343,7 +370,20 @@ class _ThreadState:
             image = bool((left and left.has_image) or (right and right.has_image))
             files = tuple(dict.fromkeys((left.attachments if left else ()) + (right.attachments if right else ())))
             self._add_turn(Turn(label, _with_tags(left), _with_tags(right), image, files))
-        return bool(left_parts and right_parts and any(left is None or right is None for left, right in pairs))
+        return bool(pairs), bool(left_parts and right_parts and any(left is None or right is None for left, right in pairs))
+
+
+def _round_subcolumns(table: Table) -> set[tuple[int, ...]]:
+    layouts = set()
+    headers = {}
+    for _, row in sorted(table.rows.items()):
+        headers = _headers(row) or headers
+        for role in ("buyer", "builder"):
+            columns = headers.get(role, ())
+            if len(columns) > 1 and (left := row.get(columns[0])) is not None:
+                if left is not row.get(columns[1]) and _ROUND.fullmatch(left.text):
+                    layouts.add(columns)
+    return layouts
 
 
 def _parse_table(table: Table, *, strict_number_span: bool) -> tuple[list[Thread], list[str], str, list[dict]]:
@@ -353,7 +393,19 @@ def _parse_table(table: Table, *, strict_number_span: bool) -> tuple[list[Thread
     current: _ThreadState | None = None
     party = ""
     unassigned: list[dict] = []
+    revision = ""
+    assigned_numbers: set[tuple[str, str]] = set()
+    seen_word_cells: set[object] = set()
+    word_threads: dict[object, _ThreadState] = {}
+    round_subcolumns = _round_subcolumns(table)
     for index, row in sorted(table.rows.items()):
+        first_text = next((cell.text for _, cell in sorted(row.items()) if cell.text), "")
+        if not columns or re.match(r"^rev\.?(?:\s|:|$)", first_text, re.I):
+            if new_revision := _comment_revision(row, {}):
+                if new_revision != revision:
+                    current = None
+                    revision = new_revision
+                continue
         headers = _headers(row)
         if headers:
             columns = headers
@@ -365,6 +417,8 @@ def _parse_table(table: Table, *, strict_number_span: bool) -> tuple[list[Thread
             continue
 
         number = _field(row, columns, "number")
+        if _normalize(number).rstrip(". )") in _RESERVED_NUMBERS:
+            continue
         number_cells = _row_cells(row, columns["number"])
         number_origin = number_cells[0].origin if number_cells else None
         buyer = _row_cells(row, columns["buyer"])
@@ -372,38 +426,57 @@ def _parse_table(table: Table, *, strict_number_span: bool) -> tuple[list[Thread
         status = _field(row, columns, "status")
         shared_round = _ROUND.fullmatch(_field(row, columns, "round"))
         round_label = shared_round["label"].casefold() if shared_round else ""
-        if _normalize(number).rstrip(". )") in _RESERVED_NUMBERS:
-            continue
-        if number:
-            if not _NUMBER.fullmatch(number):
-                current = None
-                continue
+        buyer_left, *buyer_body = columns["buyer"]
+        builder_left, *builder_body = columns["builder"]
+        buyer_split = (columns["buyer"] in round_subcolumns and buyer_left in row
+                       and row[buyer_left] is not row.get(buyer_body[0]))
+        builder_split = (columns["builder"] in round_subcolumns and builder_left in row
+                         and row[builder_left] is not row.get(builder_body[0]))
+        reason = "comment number missing"
+        if _NUMBER.fullmatch(number):
             if current is None or current.number_origin != number_origin:
-                thread = Thread(number, table.name)
-                current = _ThreadState(thread, number_origin=number_origin)
-                threads.append(thread)
-        if not number and strict_number_span:
+                current = word_threads.get(number_origin) if strict_number_span else None
+                if current is None:
+                    thread = Thread(number, table.name)
+                    current = _ThreadState(thread, seen=seen_word_cells if strict_number_span else set(),
+                                           number_origin=number_origin)
+                    if strict_number_span:
+                        word_threads[number_origin] = current
+                    threads.append(thread)
+        elif number:
             current = None
+            reason = "invalid comment number"
+        elif strict_number_span and current:
+            last_row, last_column = table.merge_ranges.get(current.number_origin, (-1, -1))
+            if index > last_row or not (current.number_origin[1] <= columns["number"][0] <= last_column):
+                current = None
         if current is None:
-            if any(cell.text or cell.attachments or cell.has_image for cell in buyer + builder):
-                warnings.append(f"{table.name}, row {index + 1}: comment number missing")
-                unassigned.append({"source": table.name, "row": index + 1,
-                                   "buyer_comment": "\n".join(cell.text for cell in buyer if cell.text),
-                                   "builder_reply": "\n".join(cell.text for cell in builder if cell.text),
-                                   "has_image": any(cell.has_image for cell in buyer + builder),
-                                   "attachments": list(dict.fromkeys(name for cell in buyer + builder
-                                                                      for name in cell.attachments))})
+            seen = seen_word_cells if strict_number_span else set()
+            left = _side_parts(buyer, seen, split_columns=buyer_split)
+            right = _side_parts(builder, seen, split_columns=builder_split)
+            if left or right:
+                warnings.append(f"{table.name}, row {index + 1}: {reason}")
+                unassigned.append({"source": table.name, "row": index + 1, "reason": reason,
+                                   "buyer_comment": left[0].text if left else "",
+                                   "builder_reply": right[0].text if right else "",
+                                   "has_image": any(part.has_image for part in left + right),
+                                   "attachments": list(dict.fromkeys(name for part in left + right
+                                                                      for name in part.attachments))})
             continue
         if status:
             current.thread.raw_status = status
         if not current.thread.reviewer_initial:
             current.thread.reviewer_initial = _field(row, columns, "initial")
-        buyer_left, *buyer_body = columns["buyer"]
-        builder_left, *builder_body = columns["builder"]
-        buyer_split = bool(buyer_body and buyer_left in row and row[buyer_left] is not row.get(buyer_body[0]))
-        builder_split = bool(builder_body and builder_left in row
-                             and row[builder_left] is not row.get(builder_body[0]))
-        if current.add(buyer, builder, round_label, buyer_split=buyer_split, builder_split=builder_split):
+        has_payload, ambiguous = current.add(buyer, builder, round_label, buyer_split=buyer_split,
+                                             builder_split=builder_split)
+        if has_payload:
+            key = revision, current.thread.comment_no.casefold()
+            if not current.thread.source_rows and key in assigned_numbers:
+                warnings.append(f"{table.name}, row {index + 1}: duplicate comment number {current.thread.comment_no}"
+                                + (f" in REV {revision}" if revision else ""))
+            assigned_numbers.add(key)
+            current.thread.source_rows.append(index + 1)
+        if ambiguous:
             warnings.append(f"{table.name}, row {index + 1}: ambiguous rounds for comment {current.thread.comment_no}")
     for thread in threads:
         families = {_round_key(turn.round_label)[0] for turn in thread.turns}
@@ -472,7 +545,7 @@ def parse_document(path: Path, original_path: Path | None = None, *, include_pre
             raise ParseError(message)
         warnings.append(message)
 
-    metadata: dict[str, str] = {}
+    metadata: dict[str, str | int] = {}
     if file_type == ".xlsx":
         names = {table.name for table in accepted_tables}
         metadata_sources = accepted_tables + [table for table in tables if table.name not in names]
@@ -482,10 +555,10 @@ def parse_document(path: Path, original_path: Path | None = None, *, include_pre
         for key, value in _metadata(table, preserve_hull_spacing=file_type == ".docx").items():
             metadata.setdefault(key, value)
     if file_type == ".docx":
+        # Prefer the latest explicitly labelled comment revision across the Word tables.
         for table in tables[1:]:
-            for key, value in _metadata(table).items():
-                if key in {"total", "open", "approval_status"}:
-                    metadata.setdefault(key, value)
+            if revision := _metadata(table).get("comment_rev"):
+                metadata["comment_rev"] = revision
     for key, value in _path_metadata(original_path or path).items():
         metadata.setdefault(key, value)
     if "comment_party" in metadata:

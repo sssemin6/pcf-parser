@@ -18,6 +18,7 @@ class Cell:
     origin: object = None
     has_image: bool = False
     attachments: tuple[str, ...] = ()
+    checked: bool | None = None
 
 
 @dataclass
@@ -25,6 +26,7 @@ class Table:
     name: str
     rows: dict[int, dict[int, Cell]]
     warnings: list[str] = field(default_factory=list)
+    merge_ranges: dict[tuple[int, int], tuple[int, int]] = field(default_factory=dict)
 
 
 _FILE_LABEL = re.compile(
@@ -71,7 +73,43 @@ def _anchor(node: ElementTree.Element) -> tuple[int, int] | None:
     return None
 
 
-def _sheet_objects(path: Path) -> dict[str, tuple[dict[tuple[int, int], list[str]], set[tuple[int, int]], list[str]]]:
+def _checked(value: str | None) -> bool | None:
+    if value is None:
+        return None
+    return {"1": True, "true": True, "checked": True,
+            "0": False, "false": False, "unchecked": False}.get(value.strip().lower())
+
+
+def _checkboxes(sheet: ElementTree.Element, relationships: dict[str, ElementTree.Element],
+                archive: ZipFile, part: str, names: set[str]) -> dict[tuple[int, int], tuple[bool | None, str]]:
+    controls = {}
+    for control in sheet.findall(".//{*}control"):
+        target = _target(part, relationships.get(control.get(_REL_NS + "id")))
+        coordinate = _anchor(control)
+        if target not in names or coordinate is None:
+            continue
+        properties = ElementTree.fromstring(archive.read(target))
+        if properties.get("objectType", "").casefold() == "checkbox":
+            controls[coordinate] = _checked(properties.get("checked")), properties.get("fmlaLink", "")
+    for legacy in sheet.findall("./{*}legacyDrawing"):
+        target = _target(part, relationships.get(legacy.get(_REL_NS + "id")))
+        if target not in names:
+            continue
+        for data in ElementTree.fromstring(archive.read(target)).findall(".//{*}ClientData"):
+            if data.get("ObjectType", "").casefold() != "checkbox":
+                continue
+            row, col = data.findtext("{*}Row", ""), data.findtext("{*}Column", "")
+            if not (row.isdecimal() and col.isdecimal()):
+                anchor = [value.strip() for value in data.findtext("{*}Anchor", "").split(",")]
+                if len(anchor) == 8:
+                    col, row = anchor[0], anchor[2]
+            if row.isdecimal() and col.isdecimal():
+                controls.setdefault((int(row), int(col)),
+                                    (_checked(data.findtext("{*}Checked")), data.findtext("{*}FmlaLink", "")))
+    return controls
+
+
+def _sheet_objects(path: Path) -> dict:
     result = {}
     with ZipFile(path) as archive:
         names = set(archive.namelist())
@@ -116,12 +154,12 @@ def _sheet_objects(path: Path) -> dict[str, tuple[dict[tuple[int, int], list[str
                         else:
                             row, column = coordinate
                             warnings.append(f"{name}, row {row + 1}, column {column + 1}: unresolved image reference")
-            result[name] = files, images, warnings
+            result[name] = files, images, warnings, _checkboxes(sheet, relationships, archive, part, names)
     return result
 
 
 def _excel_table(sheet: Worksheet, embeddings: dict[tuple[int, int], list[str]], images: set[tuple[int, int]],
-                 warnings: list[str]) -> Table:
+                 warnings: list[str], controls: dict[tuple[int, int], tuple[bool | None, str]]) -> Table:
     rows: dict[int, dict[int, Cell]] = {}
     # Visit stored cells so formatting an entire column cannot force a dense scan.
     for (row, column), cell in sheet._cells.items():
@@ -133,9 +171,23 @@ def _excel_table(sheet: Worksheet, embeddings: dict[tuple[int, int], list[str]],
             text = str(cell.value).strip()
         if text:
             origin = (row - 1, column - 1)
-            rows.setdefault(origin[0], {})[origin[1]] = Cell(text, origin, attachments=_filenames(text))
+            rows.setdefault(origin[0], {})[origin[1]] = Cell(text, origin, attachments=_filenames(text),
+                                                          checked=cell.value if isinstance(cell.value, bool) else None)
 
     merged_ranges = tuple(sheet.merged_cells.ranges)
+    for (row, col), (checked, linked) in controls.items():
+        match = re.fullmatch(r"(?:(?P<sheet>[^!]+)!)?\$?([A-Z]{1,3})\$?([1-9][0-9]*)", linked, re.I)
+        if match and (not match["sheet"] or match["sheet"].strip("'") == sheet.title):
+            value = sheet[f"{match[2]}{match[3]}"].value
+            if isinstance(value, (bool, int)) and value in (0, 1):
+                checked = bool(value)
+        row, col = next(((region.min_row - 1, region.min_col - 1) for region in merged_ranges
+                         if region.min_row <= row + 1 <= region.max_row and region.min_col <= col + 1 <= region.max_col),
+                        (row, col))
+        cells = rows.setdefault(row, {})
+        cell = cells.get(col, Cell(origin=(row, col)))
+        cells[col] = replace(cell, checked=checked)
+
     for region in merged_ranges:
         row_start, column_start = region.min_row - 1, region.min_col - 1
         cell = rows.get(row_start, {}).get(column_start)
@@ -184,7 +236,7 @@ def read_excel(path: Path) -> list[Table]:
         reader.archive.read = read_without_drawings
         try:
             reader.read()
-            return [_excel_table(sheet, *objects.get(sheet.title, ({}, set(), [])))
+            return [_excel_table(sheet, *objects.get(sheet.title, ({}, set(), [], {})))
                     for sheet in reader.wb.worksheets]
         finally:
             reader.archive.close()
@@ -224,11 +276,20 @@ def read_word(path: Path) -> list[Table]:
                                                "unresolved image reference")
                 files = tuple(dict.fromkeys(_filenames(text) + embedded))
                 cell = Cell(text, (row_index, column), image, files)
-                if node.vMerge == "continue" and not (text or image or files):
-                    cell = previous.get(column, cell)
+                start = previous.get(column) if node.vMerge == "continue" else None
+                if start is not None and result.merge_ranges[start.origin][1] != column + node.grid_span - 1:
+                    start = None
+                if start is not None:
+                    result.merge_ranges[start.origin] = (row_index, column + node.grid_span - 1)
+                    if not (text or image or files):
+                        cell = start
+                elif node.vMerge == "restart" or (node.vMerge == "continue" and text):
+                    result.merge_ranges[cell.origin] = (row_index, column + node.grid_span - 1)
                 for offset in range(node.grid_span):
                     cells[column + offset] = cell
-                if node.vMerge is not None:
+                if start is not None:
+                    merged[column] = start
+                elif cell.origin in result.merge_ranges:
                     merged[column] = cell
                 column += node.grid_span
             result.rows[row_index] = cells
