@@ -303,7 +303,8 @@ class ParserTest(unittest.TestCase):
             "thread_issues": [{"pattern": "병합 매칭", "detail": "라운드 위치 근거를 다시 확인"}],
             "parser_fix_suggestions": ["parser.py의 병합 범위 회귀 테스트 추가"],
         }
-        fenced = "\x60\x60\x60json\n" + json.dumps(result, ensure_ascii=False) + "\n\x60\x60\x60"
+        fenced = "<think>Ignore internal reasoning {not the answer}.</think>\n"
+        fenced += "\x60\x60\x60json\n" + json.dumps(result, ensure_ascii=False) + "\n\x60\x60\x60"
         response = json.dumps({"choices": [{"message": {"content": fenced}}]}).encode()
         with (patch.dict("os.environ", env, clear=True),
               patch("pcf_parser.llm.http.client.HTTPSConnection") as https,
@@ -321,6 +322,7 @@ class ParserTest(unittest.TestCase):
             self.assertEqual(request.args, ("POST", "/v1/chat/completions"))
             body = json.loads(request.kwargs["body"])
             self.assertEqual((body["model"], body["temperature"], body["stream"]), ("review-model", 0, False))
+            self.assertEqual(body["max_tokens"], 4096)
             prompt = json.loads(body["messages"][1]["content"])
             self.assertEqual(set(prompt), {"metadata", "threads", "warnings", "raw_preview"})
             self.assertTrue(prompt["raw_preview"])
@@ -569,30 +571,49 @@ class ParserTest(unittest.TestCase):
                             "PCF_LLM_MODEL=fixture-model\nPCF_LLM_TLS_VERIFY=1\n", encoding="utf-8")
         error = ssl.SSLCertVerificationError("untrusted root")
         error.verify_code = -2146762487
-        first, second = Mock(), Mock()
+        first, second, third = Mock(), Mock(), Mock()
         first.request.side_effect = error
         second.getresponse.return_value.status = 200
         second.getresponse.return_value.read.return_value = json.dumps(
             {"choices": [{"message": {"content": json.dumps({"verdict": "PASS"})}}]},
         ).encode("utf-8")
+        third.getresponse = second.getresponse
         with (patch("pcf_parser.llm._WINDOWS_ENV", self.root / ".env"),
               patch("pcf_parser.llm.sys.platform", "win32"),
               patch.dict(sys.modules, {"truststore": SimpleNamespace(SSLContext=ssl.SSLContext)}),
               patch("pcf_parser.llm.sys.path", sys.path[:]),
-              patch("pcf_parser.llm.http.client.HTTPSConnection", side_effect=[first, second]) as https,
+              patch("pcf_parser.llm.http.client.HTTPSConnection", side_effect=[first, second, third]) as https,
               self.assertLogs("pcf_parser.llm", "WARNING") as logs):
             client = GatewayClient.from_env()
             self.assertEqual(client.complete("system", "sample document"), {"verdict": "PASS"})
-        verified, retried = (call.kwargs["context"] for call in https.call_args_list)
+            self.assertEqual(client.complete("system", "second document"), {"verdict": "PASS"})
+        verified, retried, reused = (call.kwargs["context"] for call in https.call_args_list)
         self.assertEqual(verified.verify_mode, ssl.CERT_REQUIRED)
         self.assertTrue(verified.check_hostname)
         self.assertEqual(retried.verify_mode, ssl.CERT_NONE)
         self.assertFalse(retried.check_hostname)
+        self.assertIs(retried, reused)
+        self.assertEqual(len(logs.output), 1)
         self.assertEqual(first.request.call_args, second.request.call_args)
         first.close.assert_called_once()
         second.close.assert_called_once()
+        third.close.assert_called_once()
         self.assertNotIn("fixture-key", "\n".join(logs.output))
         self.assertNotIn("sample document", "\n".join(logs.output))
+
+    def test_gateway_reports_truncated_json_and_times_out_clearly(self):
+        client = GatewayClient("gateway.example.test", 443, "deepseek-test", "fixture-key", ssl.create_default_context())
+        with patch("pcf_parser.llm.http.client.HTTPSConnection") as https:
+            connection = https.return_value
+            response = connection.getresponse.return_value
+            response.status = 200
+            response.read.return_value = b'{"choices":[{"finish_reason":"length","message":{"content":"<think>"}}]}'
+            with self.assertRaisesRegex(GatewayError, "reached the token limit"):
+                client.complete("system", "document")
+            self.assertEqual(json.loads(connection.request.call_args.kwargs["body"])["max_tokens"], 8192)
+            connection.request.side_effect = TimeoutError
+            with self.assertRaisesRegex(GatewayError, "timed out after 120 seconds"):
+                client.complete("system", "document")
 
     def test_windows_gateway_untrusted_root_retry_requires_exact_gateway_and_no_pem(self):
         root_env = self.root / "env"

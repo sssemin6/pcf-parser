@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 _CHAT = "/v1/chat/completions"
 _MAX_RESPONSE = 2 * 1024 * 1024
 _FENCE = re.compile(r"\s*\x60{3}(?:json)?[ \t]*\r?\n(.*?)\r?\n\x60{3}\s*", re.I | re.S)
+_THINKING = re.compile(r"<think>.*?</think>", re.I | re.S)
 _ENV_NAME = "pcf-llm.env"
 _WINDOWS_ENV = Path(r"C:\.env") if os.name == "nt" else None
 _QUOTED_VALUE = re.compile(r"""(?:"([^"]*)"|'([^']*)')\s*(?:#.*)?""")
@@ -62,14 +63,26 @@ def _file_settings() -> list[dict[str, str]]:
     return [settings for path in paths if (settings := _read_settings(path)) is not None]
 
 
-def completion_json(content: str) -> dict:
+def completion_json(content: str | list) -> dict:
+    if isinstance(content, list):
+        content = "".join(
+            block["text"] for block in content
+            if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str)
+        )
     if not isinstance(content, str):
         raise GatewayError("LLM response has no message content.")
     fence = _FENCE.fullmatch(content)
     try:
         data = json.loads(fence[1] if fence else content)
     except ValueError:
-        raise GatewayError("LLM message is not valid JSON.") from None
+        visible = _THINKING.sub("", content)
+        first, last = visible.find("{"), visible.rfind("}")
+        if first < 0 or last < first:
+            raise GatewayError("LLM message is not valid JSON.") from None
+        try:
+            data = json.loads(visible[first:last + 1])
+        except ValueError:
+            raise GatewayError("LLM message is not valid JSON.") from None
     if not isinstance(data, dict):
         raise GatewayError("LLM message must be a JSON object.")
     return data
@@ -194,12 +207,15 @@ class GatewayClient:
             connection.close()
 
     def complete(self, instructions: str, prompt: str) -> dict:
+        token_field = "max_completion_tokens" if self.host == "api.openai.com" else "max_tokens"
         body = json.dumps({
             "model": self.model,
             "messages": [{"role": "system", "content": instructions}, {"role": "user", "content": prompt}],
             "temperature": 0,
+            token_field: 8192 if self.model.startswith("deepseek-") else 4096,
             "stream": False,
         }, ensure_ascii=False).encode("utf-8")
+        retry_context = None
         try:
             try:
                 payload = self._request(body, self.context)
@@ -210,7 +226,8 @@ class GatewayClient:
                     raise
                 _LOG.warning("Retrying HTTPS to %s with certificate verification disabled after CERT_E_UNTRUSTEDROOT.",
                              self.host)
-                payload = self._request(body, _tls_context("0", ""))
+                retry_context = _tls_context("0", "")
+                payload = self._request(body, retry_context)
         except ssl.SSLCertVerificationError as exc:
             reason = getattr(exc, "verify_message", None) or "certificate validation failed"
             raise GatewayError(
@@ -219,12 +236,25 @@ class GatewayClient:
                 "PCF_LLM_CA_FILE in your gateway configuration to the approved PEM CA bundle, "
                 "or use your OS trusted certificate store."
             ) from None
+        except TimeoutError:
+            raise GatewayError(f"LLM gateway timed out after {self.timeout:g} seconds.") from None
         except (OSError, http.client.HTTPException, ValueError) as exc:
             raise GatewayError(f"LLM gateway request failed ({type(exc).__name__}).") from None
         if len(payload) > _MAX_RESPONSE:
             raise GatewayError("LLM response exceeded the size limit.")
         try:
-            content = json.loads(payload)["choices"][0]["message"]["content"]
-        except (ValueError, KeyError, IndexError, TypeError):
+            choice = json.loads(payload)["choices"][0]
+            content = choice["message"]["content"]
+            finish_reason = choice.get("finish_reason")
+        except (AttributeError, ValueError, KeyError, IndexError, TypeError):
             raise GatewayError("LLM gateway response does not contain choices[0].message.content.") from None
-        return completion_json(content)
+        try:
+            result = completion_json(content)
+        except GatewayError:
+            if finish_reason == "length":
+                raise GatewayError("LLM response reached the token limit before producing valid JSON.") from None
+            raise
+        if retry_context is not None:
+            self.context = retry_context
+            self.retry_untrusted_root = False
+        return result
