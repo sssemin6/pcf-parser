@@ -341,11 +341,13 @@ class ParserTest(unittest.TestCase):
             row = db.execute("SELECT hull_no, ship_type, rev_no FROM pcf_documents WHERE file_path = ?",
                              (str(self.docx),)).fetchone()
             self.assertEqual(tuple(row), ("3228/3229", "7,000 TEU CONTAINER", "100"))
-            for revision_cells in (("Rev No. ORI",), ("Rev No.: ORI",), ("Rev No.", "ORI")):
-                with self.subTest(revision_cells=revision_cells):
+            for cover_rows in ((("Rev No. ORI",),), (("Rev No.: ORI",),), (("Rev No.", "ORI"),),
+                               (("Rev No.", "Date"), ("ORI", "2026-11-30"))):
+                with self.subTest(cover_rows=cover_rows):
                     workbook = Workbook()
                     sheet = workbook.active
-                    sheet.append(revision_cells)
+                    for cover_row in cover_rows:
+                        sheet.append(cover_row)
                     sheet.append(_HEADERS)
                     sheet.append(["1", "Check the first issue", "Verified"])
                     workbook.save(self.xlsx)
@@ -507,7 +509,7 @@ class ParserTest(unittest.TestCase):
             self.assertEqual(main(["parse", str(self.root), "--out", str(parsed)]), 0)
             cached_path = parsed / "example.xlsx.json"
             legacy = json.loads(cached_path.read_text(encoding="utf-8"))
-            legacy["schema_version"] = 2
+            legacy["schema_version"] = 3
             legacy["metadata"]["hull_no"] = None
             cached_path.write_text(json.dumps(legacy), encoding="utf-8")
             self.assertEqual(main(["parse", str(self.root), "--out", str(parsed)]), 0)
@@ -528,7 +530,7 @@ class ParserTest(unittest.TestCase):
             for rule in ("has_image: true", "[IMAGE_ATTACHED]", "attachments: []",
                          "image_attachment_mismatch", 'reviewer_initial: ""', "Initial cell is blank",
                          "metadata.approval_status", "null is valid", "every thread is CLOSED",
-                         "Comment History", "Buyer Ref. No.", "Builder Ref. No."):
+                         "Revised drawing required", "Comment History", "Buyer Ref. No.", "Builder Ref. No."):
                 self.assertIn(rule, instructions)
             prompt = json.loads(body["messages"][1]["content"])
             self.assertEqual(set(prompt), {"metadata", "threads", "warnings", "raw_preview", "total_threads"})
@@ -546,6 +548,41 @@ class ParserTest(unittest.TestCase):
         self.assertIn("병합 매칭 (2개 파일)", summary)
         self.assertIn("sub/example.docx.json", summary)
         self.assertIn("parser.py의 병합 범위 회귀 테스트 추가", summary)
+
+    def test_windows_force_pipeline_refreshes_same_hash_json_and_db_before_review(self):
+        _write_split_excel(self.xlsx)
+        launcher = Path(__file__).resolve().parents[1] / "pcf-windows.py"
+        output = self.root / "work"
+        cached_path = output / "parsed" / "example.xlsx.json"
+        index = self.root / "localappdata" / "PCF Parser" / "pcf.sqlite3"
+        index.parent.mkdir(parents=True)
+        with redirect_stdout(StringIO()):
+            self.assertEqual(main(["parse", str(self.root), "--out", str(cached_path.parent)]), 0)
+            self.assertEqual(main(["ingest", str(self.root), "--db", str(index)]), 0)
+        cached = json.loads(cached_path.read_text(encoding="utf-8"))
+        cached["threads"][0]["comment_no"] = "REV"
+        cached_path.write_text(json.dumps(cached), encoding="utf-8")
+        with closing(database.connect(index)) as db, db:
+            db.execute("UPDATE pcf_threads SET comment_no = 'REV', search_text = 'stale marker'")
+
+        def verify_before_review(_instructions, prompt):
+            self.assertEqual(json.loads(prompt)["threads"][0]["comment_no"], "1-a")
+            updated = json.loads(cached_path.read_text(encoding="utf-8"))
+            self.assertEqual(updated["file_hash"], cached["file_hash"])
+            self.assertEqual(updated["threads"][0]["comment_no"], "1-a")
+            with closing(database.connect(index, create=False)) as db:
+                self.assertEqual(database.search(db, "stale", 10), [])
+                self.assertEqual(database.search(db, "pump", 10)[0]["comment_no"], "1-a")
+            return {"verdict": "PASS", "metadata_issues": [], "thread_issues": [], "parser_fix_suggestions": []}
+
+        with (patch("sys.argv", [str(launcher), "pipeline", str(self.root), "--out", str(output), "--force"]),
+              patch("pcf_parser.review.GatewayClient.from_env") as gateway, redirect_stdout(StringIO()),
+              self.assertRaises(SystemExit) as exited):
+            gateway.return_value.model = "offline-test"
+            gateway.return_value.complete.side_effect = verify_before_review
+            runpy.run_path(str(launcher), run_name="__main__")
+        self.assertEqual(exited.exception.code, 0)
+        gateway.return_value.complete.assert_called_once()
 
     def test_pipeline_records_gateway_failure_and_keeps_unmapped_preview(self):
         workbook = Workbook()
@@ -968,4 +1005,5 @@ class ParserTest(unittest.TestCase):
         with redirect_stdout(output):
             self.assertEqual(main(["search", '"pump capacity"', "--db", str(self.db_path)]), 0)
         self.assertEqual(len(json.loads(output.getvalue())[0]["turns"]), 5)
+
 

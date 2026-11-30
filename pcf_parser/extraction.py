@@ -2,15 +2,17 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import sqlite3
 from tempfile import NamedTemporaryFile
 
+from . import database
 from .ingest import SkipFile, _check_encryption, _digest, _paths
 from .models import METADATA_FIELDS
 from .parser import ParseError, parse_document
 
 
 PARSE_REPORT = "_parse_report.json"
-_FORMAT_VERSION = 3
+_FORMAT_VERSION = 4
 
 
 def read_json(path: Path):
@@ -47,7 +49,8 @@ def _current_document(output: Path, source: Path, digest: str) -> dict | None:
     return None
 
 
-def parse_folder(root: Path, output: Path, *, force: bool = False) -> dict:
+def parse_folder(root: Path, output: Path, *, force: bool = False,
+                 db: sqlite3.Connection | None = None) -> dict:
     root = root.resolve()
     if not root.is_dir():
         raise NotADirectoryError(root)
@@ -63,7 +66,7 @@ def parse_folder(root: Path, output: Path, *, force: bool = False) -> dict:
         try:
             digest = _digest(source)
             parsed = None if force else _current_document(target, source, digest)
-            if parsed is not None:
+            if parsed is not None and (db is None or database.is_current(db, source, digest)):
                 report["unchanged"] += 1
             else:
                 _check_encryption(source)
@@ -75,11 +78,14 @@ def parse_folder(root: Path, output: Path, *, force: bool = False) -> dict:
                 for thread in parsed["threads"]:
                     for order, turn in enumerate(thread["turns"], start=1):
                         turn["turn_order"] = order
+                file_type = source.suffix.lower().lstrip(".")
+                if db is not None:
+                    database.save(db, source, digest, file_type, document, force=True)
                 write_json(target, {
                     "schema_version": _FORMAT_VERSION,
                     "file_path": str(source),
                     "file_hash": digest,
-                    "file_type": source.suffix.lower().lstrip("."),
+                    "file_type": file_type,
                     "parsed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                     **parsed,
                 })
@@ -94,4 +100,5 @@ def parse_folder(root: Path, output: Path, *, force: bool = False) -> dict:
             report["failed"][relative.as_posix()] = f"{type(exc).__name__}: {exc}"
     write_json(output / PARSE_REPORT, report)
     return report
+
 

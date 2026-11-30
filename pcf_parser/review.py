@@ -24,6 +24,7 @@ If the source table has no Initial column or the source Initial cell is blank, r
 metadata.approval_status comes from the drawing approval checkbox at the top of the form:
 Approved, Approved with comments, Not approved, or Noted. If no checkbox is marked, null is valid.
 Thread status is independent. Do not suggest Closed for metadata.approval_status even if every thread is CLOSED.
+An instruction such as Revised drawing required does not set metadata.approval_status.
 Multi-row Comment History tables (Buyer Ref. No., Builder Ref. No., Date) are outside scalar
 metadata extraction. Do not report omitted history as missing metadata.
 Do not raise WARN for these expected schema cases.
@@ -207,4 +208,5 @@ def review_folder(root: Path, output: Path) -> dict:
     write_json(output / "feedback_report.json", report)
     write_text(output / "feedback_summary.md", _markdown(report))
     return report
+
 

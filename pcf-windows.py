@@ -114,7 +114,7 @@ def run_menu(pcf_main) -> int:
                 force = input("변경되지 않은 파일도 다시 파싱할까요? [y/N]: ").strip().lower()
                 args = ["pipeline", source, "--out", output or str(default_output)]
                 if force == "y":
-                    args.append("--force")
+                    args.extend(["--force", "--db", str(database)])
             else:
                 args = ["ingest", source, "--db", str(database)]
         else:
@@ -157,7 +157,7 @@ def main() -> int:
         print("PCF Parser runtime OK")
         return 0
     if args and args != ["--menu"]:
-        return pcf_main(args)
+        return pcf_main(args, default_pipeline_db=local_data_dir() / "pcf.sqlite3")
     try:
         return run_menu(pcf_main) if args else run_automatic()
     except (EOFError, KeyboardInterrupt):
@@ -170,3 +170,4 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

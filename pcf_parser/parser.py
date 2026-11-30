@@ -34,6 +34,7 @@ _INLINE_ROUND = re.compile(
     r"[. \t:–-]*", re.I | re.M,
 )
 _NUMBER = re.compile(r"(?=[A-Za-z0-9./-]*[0-9])[A-Za-z0-9]+(?:[./-][A-Za-z0-9]+)*\.?\)?")
+_REV_VALUE = re.compile(r"[A-Z0-9][A-Z0-9./-]*", re.I)
 _RESERVED_NUMBERS = {"rev", "org", "no", "item", "total"}
 _FOLLOW_UP = re.compile(r"^(?:the\s+)?(?:builder|yard)\s+(?:is\s+)?look(?:s|ing)?\s+forward\s+to\b", re.I)
 _HULL_VALUE = r"[A-Z0-9]+(?:[ \t]*[./-][ \t]*[A-Z0-9]+)*"
@@ -139,7 +140,19 @@ def _metadata(table: Table, limit: int | None) -> dict[str, str]:
                     found[field_name] = match[1].strip()
                 elif is_label:
                     neighbor = _right_cell(cells, position).text
-                    if neighbor and not _METADATA_LABEL.match(neighbor.strip()):
+                    if field_name == "rev_no":
+                        below = table.rows.get(index + 1, {}).get(column, _EMPTY)
+                        candidates = [neighbor.strip()]
+                        if below.origin != cell.origin and (limit is None or index + 1 < limit):
+                            candidates.append(below.text.strip())
+                        for value in candidates:
+                            normalized = _normalize(value)
+                            if (_REV_VALUE.fullmatch(value) and not _METADATA_LABEL.match(value)
+                                    and normalized != "date"
+                                    and not any(re.fullmatch(header, normalized) for header in _COLUMN.values())):
+                                found[field_name] = value
+                                break
+                    elif neighbor and not _METADATA_LABEL.match(neighbor.strip()):
                         found[field_name] = neighbor
     if ship_fallback:
         found.setdefault("ship_type", ship_fallback)
@@ -466,4 +479,5 @@ def search_text(thread: Thread) -> str:
         for text in (turn.buyer_comment, turn.builder_reply):
             passages.extend(line for line in text.splitlines() if line.strip() and not _ADMIN.fullmatch(line.strip()))
     return "\n".join(passages)
+
 

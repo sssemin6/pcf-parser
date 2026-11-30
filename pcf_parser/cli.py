@@ -11,13 +11,23 @@ from .ingest import ingest
 from .review import review_folder
 
 
-def run_pipeline(root: Path, output: Path, *, force: bool = False) -> tuple[dict, int]:
-    parsed = parse_folder(root, output / "parsed", force=force)
+def run_pipeline(root: Path, output: Path, *, force: bool = False,
+                 db_path: Path | None = None) -> tuple[dict, int]:
+    if not root.is_dir():
+        raise NotADirectoryError(root)
+    if force and db_path is None:
+        db_path = output / "pcf.sqlite3"
+    if db_path is None:
+        parsed = parse_folder(root, output / "parsed")
+    else:
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(connect(db_path)) as db:
+            parsed = parse_folder(root, output / "parsed", force=force, db=db)
     reviewed = review_folder(output / "parsed", output / "feedback")
     return {"parse": parsed, "review": reviewed["counts"]}, int(bool(parsed["failed"] or reviewed["counts"]["ERROR"]))
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, default_pipeline_db: Path | None = None) -> int:
     parser = ArgumentParser(description="Parse and search Office comment threads")
     commands = parser.add_subparsers(dest="command", required=True)
     scan = commands.add_parser("ingest", help="Scan a folder and update the SQLite index")
@@ -38,6 +48,9 @@ def main(argv: list[str] | None = None) -> int:
         action.add_argument("--out", type=Path, required=True)
         if command != "review":
             action.add_argument("--force", action="store_true", help="Reparse unchanged source documents")
+        if command == "pipeline":
+            default_db = default_pipeline_db or "OUT/pcf.sqlite3"
+            action.add_argument("--db", type=Path, help=f"SQLite index path (default on --force: {default_db})")
     args = parser.parse_args(argv)
 
     if args.command in {"parse", "review", "pipeline"}:
@@ -49,8 +62,9 @@ def main(argv: list[str] | None = None) -> int:
                 report = review_folder(args.root, args.out)
                 failed = report["counts"]["ERROR"] != 0
             else:
-                report, failed = run_pipeline(args.root, args.out, force=args.force)
-        except (OSError, ValueError) as exc:
+                db_path = args.db or (default_pipeline_db if args.force else None)
+                report, failed = run_pipeline(args.root, args.out, force=args.force, db_path=db_path)
+        except (OSError, ValueError, sqlite3.Error) as exc:
             parser.exit(1, f"pcf-parser: {exc}\n")
         print(json.dumps(report, indent=2, ensure_ascii=False))
         return int(failed)
@@ -75,3 +89,4 @@ def main(argv: list[str] | None = None) -> int:
         parser.exit(1, f"pcf-parser: {exc}\n")
     print(json.dumps(results, indent=2, ensure_ascii=False))
     return 0
+
