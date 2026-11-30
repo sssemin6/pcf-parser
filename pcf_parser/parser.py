@@ -17,7 +17,8 @@ _METADATA = {
     "plan_title": r"(?:plan|drawing)\s*title",
     "plan_no": r"(?:plan|drawing)\s*(?:no\.?|number)",
     "comment_party": r"comment\s*party",
-    "approval_status": r"approval\s*status",
+    "total": r"total",
+    "open": r"open",
 }
 _COLUMN = {
     "number": r"(?:(?:comment|item)\s+)?(?:no\.?|number)|item|#",
@@ -29,10 +30,6 @@ _COLUMN = {
 }
 _ROUND_LABEL = r"[a-z]\)|\d{1,3}(?:st|nd|rd|th)\b\)?"
 _ROUND = re.compile(rf"[ \t]*\(?(?P<label>{_ROUND_LABEL})[.\s:–-]*", re.I)
-_INLINE_ROUND = re.compile(
-    r"^[ \t]*\(?(?P<label>[a-z]\)|\d{1,3}(?:st|nd|rd|th)\b(?=[ \t]*(?:[:)–.\-]|\r?\n))\)?)"
-    r"[. \t:–-]*", re.I | re.M,
-)
 _NUMBER = re.compile(r"(?=[A-Za-z0-9./-]*[0-9])[A-Za-z0-9]+(?:[./-][A-Za-z0-9]+)*\.?\)?")
 _REV_VALUE = re.compile(r"[A-Z0-9][A-Z0-9./-]*", re.I)
 _RESERVED_NUMBERS = {"rev", "org", "no", "item", "total"}
@@ -51,7 +48,7 @@ _SHIP_DESCRIPTION = re.compile(
 )
 _METADATA_LABEL = re.compile(rf"^(?:{'|'.join(_METADATA.values())})(?=\s|[:：]|$)", re.I)
 _APPROVAL = {label.casefold(): label for label in ("Approved", "Approved with comments", "Not approved", "Noted")}
-_CHECK = {"x", "✓", "✔", "v", "o"}
+_CHECK = {"x", "✓", "✔", "☑", "☒", "√", "v", "o"}
 _ADMIN = re.compile(
     r"(?:waiting\s+(?:(?:for|your|buyer['’]?s|builder['’]?s|owner['’]?s|class|the|final)\s+)*confirmation"
     r"|can\s+(?:the\s+)?builder\s+understand\s+that\s+(?:the|this)\s+comment\s+is\s+closed"
@@ -86,18 +83,28 @@ def _ship_description(lines: list[str]) -> str:
     return ""
 
 
-def _metadata(table: Table, limit: int | None) -> dict[str, str]:
+def _metadata(table: Table, *, preserve_hull_spacing: bool = False) -> dict[str, str]:
     found: dict[str, str] = {}
     ship_fallback = ""
     checked_approval = ""
     for index, row in sorted(table.rows.items()):
-        if limit is not None and index >= limit:
+        if _headers(row):
             break
         cells = list(sorted(row.items()))
         for position, (column, cell) in enumerate(cells):
             if not cell.text:
                 continue
             text = cell.text.strip()
+            if (revision := re.fullmatch(r"rev\.?\s*(?:[:：]\s*|\s+)([0-9]+)", text, re.I)):
+                found.setdefault("comment_rev", revision[1])
+            elif re.fullmatch(r"rev\.?", text, re.I):
+                revision = _right_cell(cells, position).text
+                if not revision:
+                    below = table.rows.get(index + 1, {})
+                    if not _headers(below):
+                        revision = below.get(column, _EMPTY).text
+                if revision.isdecimal():
+                    found.setdefault("comment_rev", revision)
             hull = _HULL_INLINE.search(text)
             if hull:
                 hull_value = hull["value"] or ""
@@ -113,37 +120,51 @@ def _metadata(table: Table, limit: int | None) -> dict[str, str]:
                             hull_value = candidate
                             description.extend(neighbor_lines[1:])
                 if any(char.isdigit() for char in hull_value):
-                    found.setdefault("hull_no", re.sub(r"\s*([./-])\s*", r"\1", hull_value))
+                    value = hull_value if preserve_hull_spacing else re.sub(r"\s*([./-])\s*", r"\1", hull_value)
+                    found.setdefault("hull_no", value)
                 if not ship_fallback:
-                    below = table.rows.get(index + 1, {}) if limit is None or index + 1 < limit else {}
+                    below = table.rows.get(index + 1, {})
                     description.extend(
                         line for c in sorted(below) if c >= column and below[c].origin != cell.origin
                         for line in below[c].text.splitlines()
                     )
                     ship_fallback = _ship_description(description)
-            approval = _APPROVAL.get(_normalize(cell.text))
+            normalized = _normalize(cell.text)
+            for mark in sorted(_CHECK):
+                if normalized.startswith(mark + " ") or normalized.endswith(" " + mark):
+                    label = normalized.removeprefix(mark + " ").removesuffix(" " + mark)
+                    if label in _APPROVAL:
+                        checked_approval = checked_approval or _APPROVAL[label]
+                        break
+            approval = _APPROVAL.get(normalized)
             if approval and not checked_approval:
                 # A merged label may occupy multiple columns before the checkbox.
                 span = [c for c, value in cells if value.origin == cell.origin]
                 if any(_normalize(row.get(c, _EMPTY).text) in _CHECK for c in (min(span) - 1, max(span) + 1)):
                     checked_approval = approval
             for field_name, pattern in _METADATA.items():
-                if field_name in found or field_name == "hull_no":
+                if field_name in found or field_name in {"hull_no", "approval_status"}:
                     continue
                 match = re.fullmatch(rf"(?:{pattern})\s*[:：]\s*(.+)", text, re.I)
                 is_label = re.fullmatch(pattern, _normalize(text))
+                if field_name == "rev_no" and re.match(r"^rev\.?(?=\s*[:：]|\s+[0-9]|$)", text, re.I):
+                    continue
+                if not match and not is_label and field_name in {"total", "open"}:
+                    match = re.fullmatch(rf"{pattern}(?:\s*=\s*|\s+)([0-9]+)", text, re.I)
                 if not match and not is_label and field_name == "rev_no":
                     match = re.fullmatch(rf"(?:{pattern})\s+([A-Z0-9][A-Z0-9./-]*)", text, re.I)
                 if not match and not is_label and field_name == "ship_type":
                     match = _SHIP_LABEL_VALUE.fullmatch(text)
                 if match:
-                    found[field_name] = match[1].strip()
+                    value = match[1].strip()
+                    if field_name not in {"total", "open"} or value.isdecimal():
+                        found[field_name] = value
                 elif is_label:
                     neighbor = _right_cell(cells, position).text
                     if field_name == "rev_no":
                         below = table.rows.get(index + 1, {}).get(column, _EMPTY)
                         candidates = [neighbor.strip()]
-                        if below.origin != cell.origin and (limit is None or index + 1 < limit):
+                        if below.origin != cell.origin and not _headers(table.rows.get(index + 1, {})):
                             candidates.append(below.text.strip())
                         for value in candidates:
                             normalized = _normalize(value)
@@ -152,6 +173,9 @@ def _metadata(table: Table, limit: int | None) -> dict[str, str]:
                                     and not any(re.fullmatch(header, normalized) for header in _COLUMN.values())):
                                 found[field_name] = value
                                 break
+                    elif field_name in {"total", "open"}:
+                        if neighbor.isdecimal():
+                            found[field_name] = neighbor
                     elif neighbor and not _METADATA_LABEL.match(neighbor.strip()):
                         found[field_name] = neighbor
     if ship_fallback:
@@ -159,6 +183,37 @@ def _metadata(table: Table, limit: int | None) -> dict[str, str]:
     if checked_approval:
         found["approval_status"] = checked_approval
     return found
+
+
+def _comment_history(table: Table) -> list[dict]:
+    history = []
+    columns: dict[str, int] = {}
+    for index, row in sorted(table.rows.items()):
+        if _headers(row):
+            break
+        labels = {column: _normalize(cell.text) for column, cell in sorted(row.items())}
+        refs = {}
+        for column, label in labels.items():
+            match = re.fullmatch(r"(buyer|builder)(?:['’]s)?\s+ref(?:erence)?\.?\s*(?:no\.?|number)", label)
+            if match:
+                refs.setdefault(match[1], column)
+        if refs:
+            columns = {f"{side}_ref_no": column for side, column in refs.items()}
+            side = ""
+            for column, label in labels.items():
+                side = next((owner for owner, start in refs.items() if start == column), side)
+                if label in {"buyer date", "builder date"}:
+                    columns[f"{label.split()[0]}_date"] = column
+                elif label == "date" and side:
+                    columns.setdefault(f"{side}_date", column)
+            continue
+        if columns:
+            values = {key: row.get(column, _EMPTY).text for key, column in columns.items()}
+            if not any(values.values()) or any(_METADATA_LABEL.match(value) for value in values.values()):
+                columns = {}
+            elif any(values.get(f"{side}_ref_no") for side in ("buyer", "builder")):
+                history.append({"source": table.name, "row": index + 1, **values})
+    return history
 
 
 def _path_metadata(path: Path) -> dict[str, str]:
@@ -195,58 +250,21 @@ class _Part:
     attachments: tuple[str, ...] = ()
 
 
-def _parts(cell: Cell, *, split_rounds: bool = True, round_family: str = "") -> list[_Part]:
-    if not (cell.text or cell.has_image or cell.attachments):
-        return []
-    markers = _INLINE_ROUND.finditer(cell.text) if split_rounds else ()
-    parts = []
-    start = 0
+def _side_parts(cells: list[Cell], seen: set[object], *, split_columns: bool) -> list[_Part]:
     label = ""
-    for marker in markers:
-        if round_family and _round_key(marker["label"])[0] != round_family:
-            continue
-        text = cell.text[start:marker.start()].strip()
-        if text or label:
-            parts.append(_Part(label, text))
+    if split_columns and cells and (marker := _ROUND.fullmatch(cells[0].text)):
         label = marker["label"].casefold()
-        start = marker.end()
-    parts.append(_Part(label, cell.text[start:].strip()))
-
-    for filename in cell.attachments:
-        part = next((part for part in parts if filename in part.text), parts[-1])
-        part.attachments += (filename,)
-    parts[-1].has_image = cell.has_image
-    return parts
-
-
-def _side_parts(cells: list[Cell], seen: set[object], *, round_family: str) -> list[_Part]:
-    parts: list[_Part] = []
-    label = ""
-    explicit_label = False
-    for index, cell in enumerate(cells):
-        marker = _ROUND.fullmatch(cell.text) if not explicit_label else None
-        if marker and round_family and _round_key(marker["label"])[0] != round_family:
-            if index != 0 or len(cells) == 1:
-                marker = None
-        if marker:
-            explicit_label = True
-            label = marker["label"].casefold()
-        if cell.origin in seen:
-            continue
-        seen.add(cell.origin)
-        if marker:
-            cell = Cell(origin=cell.origin, has_image=cell.has_image, attachments=cell.attachments)
-        for part in _parts(cell, split_rounds=not explicit_label, round_family=round_family):
-            label = part.label or label
-            part.label = label
-            if parts and _round_key(parts[-1].label) == _round_key(label):
-                previous = parts[-1]
-                previous.text = "\n".join(filter(None, (previous.text, part.text)))
-                previous.has_image |= part.has_image
-                previous.attachments = tuple(dict.fromkeys(previous.attachments + part.attachments))
-            else:
-                parts.append(part)
-    return parts
+        first = cells[0]
+        cells = [Cell(origin=first.origin, has_image=first.has_image, attachments=first.attachments), *cells[1:]]
+    contents = []
+    for cell in cells:
+        if cell.origin not in seen:
+            seen.add(cell.origin)
+            contents.append(cell)
+    text = "\n".join(cell.text for cell in contents if cell.text)
+    files = tuple(dict.fromkeys(name for cell in contents for name in cell.attachments))
+    image = any(cell.has_image for cell in contents)
+    return [_Part(label, text, image, files)] if text or image or files else []
 
 
 def _row_cells(row: dict[int, Cell], columns: tuple[int, ...]) -> list[Cell]:
@@ -298,7 +316,7 @@ class _ThreadState:
     thread: Thread
     seen: set[object] = field(default_factory=set)
     turns_by_round: dict[tuple[str, int], list[Turn]] = field(default_factory=dict)
-    round_family: str = ""
+    number_origin: object = None
 
     def _add_turn(self, turn: Turn) -> None:
         key = _round_key(turn.round_label)
@@ -315,80 +333,83 @@ class _ThreadState:
             same_round.append(turn)
         self.thread.turns.append(turn)
 
-    def add(self, buyer: list[Cell], builder: list[Cell], round_label: str) -> bool:
-        if not self.round_family:
-            # Prefer dedicated round cells over markers embedded in the comment text.
-            labels = [round_label]
-            for side in (buyer, builder):
-                if len(side) > 1 and _ROUND.fullmatch(side[0].text):
-                    labels.append(side[0].text)
-            for cell in buyer + builder:
-                if cell.origin not in self.seen:
-                    marker = _ROUND.fullmatch(cell.text) or _INLINE_ROUND.search(cell.text)
-                    if marker:
-                        labels.append(marker["label"])
-            self.round_family = next((family for label in labels
-                                      if (family := _round_key(label)[0]) in {"number", "letter"}), "")
-        left_parts = _side_parts(buyer, self.seen, round_family=self.round_family)
-        right_parts = _side_parts(builder, self.seen, round_family=self.round_family)
+    def add(self, buyer: list[Cell], builder: list[Cell], round_label: str, *,
+            buyer_split: bool, builder_split: bool) -> bool:
+        left_parts = _side_parts(buyer, self.seen, split_columns=buyer_split)
+        right_parts = _side_parts(builder, self.seen, split_columns=builder_split)
         pairs = _join_parts(left_parts, right_parts)
         for left, right in pairs:
             label = (left and left.label) or (right and right.label) or round_label
             image = bool((left and left.has_image) or (right and right.has_image))
             files = tuple(dict.fromkeys((left.attachments if left else ()) + (right.attachments if right else ())))
             self._add_turn(Turn(label, _with_tags(left), _with_tags(right), image, files))
-        unmatched = left_parts and right_parts and any(left is None or right is None for left, right in pairs)
-        ambiguous = self.round_family != "letter" and any(len(cell.text) >= 500 and len(parts) <= 1 and re.search(
-            r"\b\d+(?:st|nd|rd|th)\b.*\b\d+(?:st|nd|rd|th)\b", cell.text, re.I | re.S
-        ) for cells, parts in ((buyer, left_parts), (builder, right_parts)) if parts for cell in cells)
-        return bool(unmatched or ambiguous)
+        return bool(left_parts and right_parts and any(left is None or right is None for left, right in pairs))
 
 
-def _parse_table(table: Table) -> tuple[list[Thread], list[str], str]:
+def _parse_table(table: Table, *, strict_number_span: bool) -> tuple[list[Thread], list[str], str, list[dict]]:
     threads: list[Thread] = []
     warnings = []
     columns: dict[str, tuple[int, ...]] = {}
     current: _ThreadState | None = None
     party = ""
+    unassigned: list[dict] = []
     for index, row in sorted(table.rows.items()):
         headers = _headers(row)
         if headers:
             columns = headers
+            if strict_number_span:
+                current = None
             party = "Class" if _normalize(_field(row, columns, "buyer")).startswith("class") else "Buyer"
             continue
         if not columns:
             continue
 
         number = _field(row, columns, "number")
+        number_cells = _row_cells(row, columns["number"])
+        number_origin = number_cells[0].origin if number_cells else None
         buyer = _row_cells(row, columns["buyer"])
         builder = _row_cells(row, columns["builder"])
         status = _field(row, columns, "status")
-        round_label = _field(row, columns, "round")
+        shared_round = _ROUND.fullmatch(_field(row, columns, "round"))
+        round_label = shared_round["label"].casefold() if shared_round else ""
         if _normalize(number).rstrip(". )") in _RESERVED_NUMBERS:
             continue
         if number:
             if not _NUMBER.fullmatch(number):
                 current = None
                 continue
-            if current is None or current.thread.comment_no != number:
+            if current is None or current.number_origin != number_origin:
                 thread = Thread(number, table.name)
-                current = _ThreadState(thread)
+                current = _ThreadState(thread, number_origin=number_origin)
                 threads.append(thread)
+        if not number and strict_number_span:
+            current = None
         if current is None:
             if any(cell.text or cell.attachments or cell.has_image for cell in buyer + builder):
                 warnings.append(f"{table.name}, row {index + 1}: comment number missing")
+                unassigned.append({"source": table.name, "row": index + 1,
+                                   "buyer_comment": "\n".join(cell.text for cell in buyer if cell.text),
+                                   "builder_reply": "\n".join(cell.text for cell in builder if cell.text),
+                                   "has_image": any(cell.has_image for cell in buyer + builder),
+                                   "attachments": list(dict.fromkeys(name for cell in buyer + builder
+                                                                      for name in cell.attachments))})
             continue
         if status:
             current.thread.raw_status = status
         if not current.thread.reviewer_initial:
             current.thread.reviewer_initial = _field(row, columns, "initial")
-        if current.add(buyer, builder, round_label):
+        buyer_left, *buyer_body = columns["buyer"]
+        builder_left, *builder_body = columns["builder"]
+        buyer_split = bool(buyer_body and buyer_left in row and row[buyer_left] is not row.get(buyer_body[0]))
+        builder_split = bool(builder_body and builder_left in row
+                             and row[builder_left] is not row.get(builder_body[0]))
+        if current.add(buyer, builder, round_label, buyer_split=buyer_split, builder_split=builder_split):
             warnings.append(f"{table.name}, row {index + 1}: ambiguous rounds for comment {current.thread.comment_no}")
     for thread in threads:
         families = {_round_key(turn.round_label)[0] for turn in thread.turns}
         if families in ({"number"}, {"letter"}):
             thread.turns.sort(key=lambda turn: _round_key(turn.round_label)[1])
-    return [thread for thread in threads if thread.turns], warnings, party
+    return [thread for thread in threads if thread.turns], warnings, party, unassigned
 
 
 def _raw_preview(tables: list[Table], accepted: list[Table]) -> list[dict]:
@@ -434,8 +455,11 @@ def parse_document(path: Path, original_path: Path | None = None, *, include_pre
     warnings = []
     parties = set()
     accepted_tables = []
+    unassigned = []
     for table in tables:
-        parsed, table_warnings, party = _parse_table(table)
+        parsed, table_warnings, party, table_unassigned = _parse_table(table, strict_number_span=file_type == ".docx")
+        warnings.extend(table.warnings)
+        unassigned.extend(table_unassigned)
         if parsed:
             threads.extend(parsed)
             accepted_tables.append(table)
@@ -455,8 +479,13 @@ def parse_document(path: Path, original_path: Path | None = None, *, include_pre
     else:
         metadata_sources = tables[:1]
     for table in metadata_sources:
-        for key, value in _metadata(table, 15 if file_type == ".xlsx" else None).items():
+        for key, value in _metadata(table, preserve_hull_spacing=file_type == ".docx").items():
             metadata.setdefault(key, value)
+    if file_type == ".docx":
+        for table in tables[1:]:
+            for key, value in _metadata(table).items():
+                if key in {"total", "open", "approval_status"}:
+                    metadata.setdefault(key, value)
     for key, value in _path_metadata(original_path or path).items():
         metadata.setdefault(key, value)
     if "comment_party" in metadata:
@@ -468,7 +497,8 @@ def parse_document(path: Path, original_path: Path | None = None, *, include_pre
     for key in ("hull_no", "plan_title"):
         if not metadata.get(key):
             warnings.append(f"Missing metadata: {key}")
-    return Document(metadata, threads, warnings, _raw_preview(tables, accepted_tables) if include_preview else [])
+    return Document(metadata, threads, warnings, _raw_preview(tables, accepted_tables) if include_preview else [],
+                    unassigned, [entry for table in tables for entry in _comment_history(table)])
 
 
 def search_text(thread: Thread) -> str:

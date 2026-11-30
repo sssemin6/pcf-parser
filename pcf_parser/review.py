@@ -26,7 +26,10 @@ Approved, Approved with comments, Not approved, or Noted. If no checkbox is mark
 Thread status is independent. Do not suggest Closed for metadata.approval_status even if every thread is CLOSED.
 An instruction such as Revised drawing required does not set metadata.approval_status.
 Multi-row Comment History tables (Buyer Ref. No., Builder Ref. No., Date) are outside scalar
-metadata extraction. Do not report omitted history as missing metadata.
+metadata extraction and are represented separately as comment_history. Do not report omitted history as missing metadata.
+metadata.comment_rev is the comment section's revision and can differ from the drawing's metadata.rev_no.
+metadata.total and metadata.open are printed counts. Differences with extracted thread counts do not justify
+adding, removing, or merging threads. Inspect unassigned_rows for source content with no confirmed comment number.
 Do not raise WARN for these expected schema cases.
 total_threads gives the full thread count. The threads list may be sampled and turn text may be truncated.
 Do not report sampling or text truncation as an extraction issue.
@@ -57,6 +60,9 @@ def _review_prompt(parsed: dict) -> str:
             })
         sampled.append({**thread, "turns": turns})
     data = {key: parsed[key] for key in _INPUT_FIELDS}
+    for key in ("unassigned_rows", "comment_history"):
+        if key in parsed:
+            data[key] = parsed[key][:40]
     data.update(threads=sampled, total_threads=total)
     return json.dumps(data, ensure_ascii=False)
 

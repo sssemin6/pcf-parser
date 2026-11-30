@@ -45,17 +45,17 @@ def _write_excel(path: Path) -> None:
     sheet = workbook.create_sheet("PCF")
     sheet.append(["Hull No.", None, "H-101"])
     sheet.merge_cells("A1:B1")
-    sheet.append(["Plan Title: Pump arrangement", None, "Approval Status", "Approved with comments"])
-    sheet.append(_HEADERS)
-    sheet.append(["1", "1st: Verify pump capacity", "1st: Measurement scheduled"])
-    sheet.append([None, "2nd: Check report\nAttachment #2: sheet.pdf", "2nd: Report provided"])
+    sheet.append(["Plan Title: Pump arrangement", None, "Approval Status", "Approved with comments", "✓"])
+    sheet.append(["No.", "Round", "Buyer’s Comments", "Builder's Reply", "Status"])
+    sheet.append(["1", "1st", "Verify pump capacity", "Measurement scheduled"])
+    sheet.append([None, "2nd", "Check report\nAttachment #2: sheet.pdf", "Report provided"])
     sheet.merge_cells("A4:A5")
-    sheet.add_image(ExcelImage(_picture()), "B5")
-    sheet.append(_HEADERS)
-    sheet.append([None, None, "3rd: Builder looks forward to confirmation"])
-    sheet.append([None, "4th: Acknowledged", "4th: Confirmed"])
-    sheet.append([None, "5th: Accepted", "5th: Closed", "Closed"])
-    sheet.append(["2", "Verify fan speed", "Confirmed"])
+    sheet.add_image(ExcelImage(_picture()), "C5")
+    sheet.append(["No.", "Round", "Buyer’s Comments", "Builder's Reply", "Status"])
+    sheet.append([None, "3rd", None, "Builder looks forward to confirmation"])
+    sheet.append([None, "4th", "Acknowledged", "Confirmed"])
+    sheet.append([None, "5th", "Accepted", "Closed", "Closed"])
+    sheet.append(["2", None, "Verify fan speed", "Confirmed"])
     second = workbook.create_sheet("Other title")
     second.append(_HEADERS)
     second.append(["1", "Confirm spare parts", "Confirmed"])
@@ -70,20 +70,18 @@ def _write_word(path: Path) -> None:
     metadata.cell(0, 2).text = "H-205"
     metadata.cell(1, 0).text = "Plan Title"
     metadata.cell(1, 1).merge(metadata.cell(1, 2)).text = "Fan arrangement"
-    body = document.add_table(rows=0, cols=4)
+    body = document.add_table(rows=0, cols=5)
     rows = (
-        ("Comment No.", "Class Comments", "Yard Reply", "Remarks"),
-        ("3", "a) Confirm airflow\nb) Inspect fan", "a) Verified", "Open"),
-        ("", "", "b) Inspection complete", "Closed"),
-        ("Comment No.", "Class Comments", "Yard Reply", "Remarks"),
-        ("", "c) Accepted", "c) Confirmed", "Closed"),
+        ("Comment No.", "Round", "Class Comments", "Yard Reply", "Remarks"),
+        ("3", "a)", "Confirm airflow", "Verified", "Open"),
+        ("", "b)", "Inspect fan", "Inspection complete", "Closed"),
+        ("", "c)", "Accepted", "Confirmed", "Closed"),
     )
     for row in rows:
         for cell, value in zip(body.add_row().cells, row):
             cell.text = value
-    body.cell(1, 0).merge(body.cell(2, 0))
-    body.cell(1, 1).merge(body.cell(2, 1))
-    body.cell(2, 2).paragraphs[0].add_run().add_picture(_picture())
+    body.cell(1, 0).merge(body.cell(3, 0))
+    body.cell(2, 3).paragraphs[0].add_run().add_picture(_picture())
     document.save(path)
 
 
@@ -121,6 +119,7 @@ def _write_split_word(path: Path) -> None:
             cell.text = value
     table.cell(2, 1).merge(table.cell(2, 2))
     table.cell(2, 3).merge(table.cell(2, 4))
+    table.cell(3, 0).merge(table.cell(4, 0))
     table.cell(3, 5).merge(table.cell(4, 5))
     table.cell(4, 4).paragraphs[0].add_run().add_picture(_picture())
     document.save(path)
@@ -205,8 +204,12 @@ class ParserTest(unittest.TestCase):
                 workbook.save(self.xlsx)
                 workbook.close()
                 turns = parse_document(self.xlsx).threads[0].turns
-                self.assertEqual([turn.round_label for turn in turns], ["1st", "2nd", ""])
-                self.assertEqual([turn.buyer_comment for turn in turns], [items, items, "b)"])
+                if split:
+                    self.assertEqual([turn.round_label for turn in turns], ["1st", "2nd", ""])
+                    self.assertEqual([turn.buyer_comment for turn in turns], [items, items, "b)"])
+                else:
+                    self.assertEqual([turn.round_label for turn in turns], ["", ""])
+                    self.assertEqual(turns[0].buyer_comment, f"1st: {items}\n2nd: {items}")
 
     def test_word_first_lettered_round_preserves_numeric_coating_text(self):
         word = make_word()
@@ -219,8 +222,8 @@ class ParserTest(unittest.TestCase):
                 cell.text = value
         word.save(self.docx)
         turns = parse_document(self.docx).threads[0].turns
-        self.assertEqual([turn.round_label for turn in turns], ["a)", "b)"])
-        self.assertEqual(turns[0].buyer_comment, coats)
+        self.assertEqual([turn.round_label for turn in turns], [""])
+        self.assertEqual(turns[0].buyer_comment, f"a) {coats}\nb) Confirm finish")
 
     def test_excel_embedded_attachment_is_tagged_at_its_anchor(self):
         source = self.root / "source.xlsx"
@@ -254,6 +257,35 @@ class ParserTest(unittest.TestCase):
         self.assertEqual(turn.attachments, ("plan.pdf", "oleObject1.bin"))
         self.assertIn("[FILE_ATTACHED: plan.pdf]", turn.builder_reply)
         self.assertIn("[FILE_ATTACHED: oleObject1.bin]", turn.builder_reply)
+
+    def test_excel_image_references_and_physical_anchors_survive_vertical_merge(self):
+        source = self.root / "drawing.xlsx"
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.append(["No.", "Round", "Buyer Comment", "Builder Reply"])
+        sheet.append(["1", "1st", "Merged buyer text", "First answer"])
+        sheet.append([None, "2nd", None, "Second answer"])
+        sheet.append([None, "3rd", "Third request", "Third answer"])
+        sheet.merge_cells("A2:A4")
+        sheet.merge_cells("C2:C3")
+        sheet.add_image(ExcelImage(_picture()), "C3")
+        sheet.add_image(ExcelImage(_picture()), "D4")
+        workbook.save(source)
+        workbook.close()
+        with ZipFile(source) as original, ZipFile(self.xlsx, "w") as modified:
+            for name in original.namelist():
+                data = original.read(name)
+                if name == "xl/drawings/drawing1.xml":
+                    data = data.replace(b'r:embed="rId2"', b'r:embed="rIdMissing"')
+                modified.writestr(name, data)
+        document = parse_document(self.xlsx)
+        first, second, third = document.threads[0].turns
+        self.assertEqual(first.buyer_comment, "Merged buyer text")
+        self.assertFalse(first.has_image)
+        self.assertEqual(second.buyer_comment, "[IMAGE_ATTACHED]")
+        self.assertTrue(second.has_image)
+        self.assertFalse(third.has_image)
+        self.assertIn(f"{sheet.title}, row 4, column 4: unresolved image reference", document.warnings)
 
     def test_merge_ranges_with_separate_round_and_content_columns(self):
         _write_split_excel(self.xlsx)
@@ -309,8 +341,9 @@ class ParserTest(unittest.TestCase):
         workbook.save(self.xlsx)
         workbook.close()
         turns = parse_document(self.xlsx).threads[0].turns
-        self.assertEqual([turn.buyer_comment for turn in turns], [coats, "Confirm finish"])
-        self.assertEqual([turn.builder_reply for turn in turns], ["Agreed", "Verified"])
+        self.assertEqual(turns[0].round_label, "")
+        self.assertEqual(turns[0].buyer_comment, "1st\n" + coats + "\n2nd – Confirm finish")
+        self.assertEqual(turns[0].builder_reply, "1st: Agreed\n2nd) Verified")
 
     def test_hull_ship_and_revision_are_extracted_and_saved_after_migration(self):
         _write_word(self.docx)
@@ -327,7 +360,7 @@ class ParserTest(unittest.TestCase):
                 table.add_row().cells[0].text = "Rev. No. 100"
                 word.save(self.docx)
                 document = parse_document(self.docx)
-                self.assertEqual(document.metadata["hull_no"], "3228/3229")
+                self.assertEqual(document.metadata["hull_no"], "3228 / 3229" if not below else "3228/3229")
                 self.assertEqual(document.metadata["ship_type"], ship)
                 self.assertEqual(document.metadata["rev_no"], "100")
 
@@ -391,20 +424,21 @@ class ParserTest(unittest.TestCase):
     def test_lettered_word_thread_keeps_numeric_ordinals_in_later_body_cells(self):
         word = make_word()
         word.add_table(rows=1, cols=1).cell(0, 0).text = "Plan Title: Painting Spec"
-        body = word.add_table(rows=0, cols=len(_HEADERS))
+        body = word.add_table(rows=0, cols=5)
         long_text = "1st coat: epoxy\n2nd: " + "polyurethane " * 38 + "\n3rd\nFinish"
         rows = (
-            _HEADERS,
-            ("1", "a) Verify coating", "a) Verified", "Open"),
-            ("", "b) Verify primer", "b) Verified", "Open"),
-            ("", long_text, "1st. Coating description", "Open"),
-            ("", "3rd", "Retain the ordinal in the original text", "Open"),
-            ("", "c) Final check", "c) Complete", "Closed"),
-            ("2", "1st: New comment", "1st: Reviewed", "Open"),
+            ("No.", "Round", "Buyer Comment", "Builder Reply", "Status"),
+            ("1", "a)", "Verify coating", "Verified", "Open"),
+            ("", "b)", "Verify primer", "Verified", "Open"),
+            ("", "", long_text, "1st. Coating description", "Open"),
+            ("", "", "3rd", "Retain the ordinal in the original text", "Open"),
+            ("", "c)", "Final check", "Complete", "Closed"),
+            ("2", "1st", "New comment", "Reviewed", "Open"),
         )
         for values in rows:
             for cell, value in zip(body.add_row().cells, values):
                 cell.text = value
+        body.cell(1, 0).merge(body.cell(5, 0))
         word.save(self.docx)
         document = parse_document(self.docx)
         first, second = document.threads
@@ -414,6 +448,97 @@ class ParserTest(unittest.TestCase):
         self.assertEqual(first.turns[3].buyer_comment, "3rd")
         self.assertEqual(second.turns[0].round_label, "1st")
         self.assertEqual(document.warnings, ["Missing metadata: hull_no"])
+
+    def test_word_number_merge_stops_at_next_anchor_and_orphans_are_preserved(self):
+        word = make_word()
+        cover = word.add_table(rows=3, cols=2)
+        cover.cell(0, 0).text = "Hull No.: H44 / H45\nLNG carrier"
+        cover.cell(1, 0).text = "Approved with comments"
+        cover.cell(1, 1).text = "☑"
+        cover.cell(2, 0).text = "Rev. No. 100"
+        cover.cell(2, 1).text = "Total: 2"
+        body = word.add_table(rows=0, cols=4)
+        rows = [("Open: 0", "", "", ""), _HEADERS, ("", "", "Unassigned opening reply", ""),
+                ("1", "First", "Acknowledged", "CLOSED"), ("", "Merged continuation", "", ""),
+                ("", "", "Out of range", ""), ("2", "Second", "", ""),
+                ("3", "Third", "", ""), ("4", "Fourth", "", ""), ("5", "Fifth", "", "")]
+        for values in rows:
+            for cell, value in zip(body.add_row().cells, values):
+                cell.text = value
+        body.cell(3, 0).merge(body.cell(4, 0))
+        other = word.add_table(rows=2, cols=5)
+        for row, values in zip(other.rows, ((*_HEADERS, "Initial"), ("1", "Other table", "", "", "AB/CD"))):
+            for cell, value in zip(row.cells, values):
+                cell.text = value
+        word.save(self.docx)
+        document = parse_document(self.docx)
+        self.assertEqual([(t.source, t.comment_no) for t in document.threads],
+                         [("Table 2", str(n)) for n in range(1, 6)] + [("Table 3", "1")])
+        first = document.threads[0]
+        self.assertEqual([t.buyer_comment for t in first.turns], ["First", "Merged continuation"])
+        self.assertEqual(first.raw_status, "CLOSED")
+        self.assertEqual([t.reviewer_initial for t in document.threads], [""] * 5 + ["AB/CD"])
+        self.assertEqual([row["builder_reply"] for row in document.unassigned_rows],
+                         ["Unassigned opening reply", "Out of range"])
+        self.assertEqual([row["row"] for row in document.unassigned_rows], [3, 6])
+        self.assertTrue(all(f"Table 2, row {row}: comment number missing" in document.warnings for row in (3, 6)))
+        self.assertEqual(document.metadata, {"hull_no": "H44 / H45", "ship_type": "LNG carrier", "rev_no": "100",
+                                           "approval_status": "Approved with comments", "total": "2",
+                                           "open": "0", "comment_party": "Buyer"})
+
+    def test_excel_history_revision_quoted_reply_and_merged_initials(self):
+        workbook = Workbook()
+        sheet = workbook.active
+        quoted = "QUOTE\n(A) keep this text\na) and this subitem\nUNQUOTE"
+        rows = [
+            ("Rev No.", "Date"), ("ORI", "2026-11-30"),
+            ("Buyer Ref. No.", "Date", "Builder Ref. No.", "Date"),
+            ("B-001", "2026-10-01", "Y-008", "2026-10-02"),
+            ("B-002", "2026-10-03", "Y-009", "2026-10-04"),
+            ("REV", 0), ("Approval Status", "Approved with comments"),
+            ("No.", "Buyer Comment", None, "Builder Reply", None, "BUYER’S INITIALS", "Status"),
+            ("1", "1st", "Request", "1st", quoted, "NYK/YN", "CLOSED"),
+            (None, "2nd", "Follow-up", "2nd", "Confirmed"),
+            (None, "3rd", None, "3rd"),
+            ("2", "1st", "Second", None, None, "QELNG/DP"),
+            ("3", "1st", "Third"), ("4", "1st", "Fourth"),
+        ]
+        for values in rows:
+            sheet.append(values)
+        for region in ("B8:C8", "D8:E8", "A9:A11", "F9:F11", "F12:F14"):
+            sheet.merge_cells(region)
+        sheet["B6"].number_format = "000"
+        sheet.add_image(ExcelImage(_picture()), "E10")
+        workbook.save(self.xlsx)
+        workbook.close()
+        document = parse_document(self.xlsx)
+        self.assertEqual(document.metadata["rev_no"], "ORI")
+        self.assertEqual(document.metadata["comment_rev"], "000")
+        self.assertNotIn("approval_status", document.metadata)
+        self.assertEqual([t.comment_no for t in document.threads], ["1", "2", "3", "4"])
+        self.assertEqual([t.reviewer_initial for t in document.threads], ["NYK/YN"] + ["QELNG/DP"] * 3)
+        self.assertEqual(document.threads[0].raw_status, "CLOSED")
+        first, second = document.threads[0].turns
+        self.assertEqual((first.round_label, first.builder_reply, first.has_image), ("1st", quoted, False))
+        self.assertEqual((second.round_label, second.has_image, second.attachments), ("2nd", True, ()))
+        self.assertEqual(document.comment_history, [
+            {"source": sheet.title, "row": 4, "buyer_ref_no": "B-001", "buyer_date": "2026-10-01",
+             "builder_ref_no": "Y-008", "builder_date": "2026-10-02"},
+            {"source": sheet.title, "row": 5, "buyer_ref_no": "B-002", "buyer_date": "2026-10-03",
+             "builder_ref_no": "Y-009", "builder_date": "2026-10-04"},
+        ])
+
+    def test_word_unresolved_image_reference_warns_without_claiming_an_image(self):
+        from docx.oxml.ns import qn
+
+        _write_split_word(self.docx)
+        word = make_word(self.docx)
+        cell = word.tables[0].cell(4, 4)
+        cell._tc.xpath(".//a:blip")[0].set(qn("r:embed"), "rIdMissing")
+        word.save(self.docx)
+        document = parse_document(self.docx)
+        self.assertFalse(document.threads[0].turns[1].has_image)
+        self.assertIn("Table 1, row 5, column 5: unresolved image reference", document.warnings)
 
     def test_word_initial_column_is_mapped_per_table(self):
         for header in ("BUYER'S INITIALS", "OWNER’S INITIAL", "CLASS INITIAL", "INITIAL"):
@@ -463,8 +588,8 @@ class ParserTest(unittest.TestCase):
                               .replace("    reviewer_initial TEXT,\n", "")
                               .replace("    rev_no TEXT,\n", ""))
             with old:
-                old.execute("INSERT INTO pcf_documents VALUES (1, ?, 'old', 'xlsx', NULL, NULL, 'Test',"
-                            " NULL, NULL, NULL, 'rule', CURRENT_TIMESTAMP)", (str(self.xlsx),))
+                old.execute("INSERT INTO pcf_documents (doc_id, file_path, file_hash, file_type, plan_title)"
+                            " VALUES (1, ?, 'old', 'xlsx', 'Test')", (str(self.xlsx),))
                 old.execute("INSERT INTO pcf_threads (doc_id, comment_no, source, initial, search_text)"
                             " VALUES (1, '1', 'PCF', 'Old initial', 'old initial')")
                 old.execute("INSERT INTO pcf_turns (thread_id, turn_order, has_image, attachments)"
@@ -509,7 +634,7 @@ class ParserTest(unittest.TestCase):
             self.assertEqual(main(["parse", str(self.root), "--out", str(parsed)]), 0)
             cached_path = parsed / "example.xlsx.json"
             legacy = json.loads(cached_path.read_text(encoding="utf-8"))
-            legacy["schema_version"] = 3
+            legacy["schema_version"] = 4
             legacy["metadata"]["hull_no"] = None
             cached_path.write_text(json.dumps(legacy), encoding="utf-8")
             self.assertEqual(main(["parse", str(self.root), "--out", str(parsed)]), 0)
@@ -533,7 +658,8 @@ class ParserTest(unittest.TestCase):
                          "Revised drawing required", "Comment History", "Buyer Ref. No.", "Builder Ref. No."):
                 self.assertIn(rule, instructions)
             prompt = json.loads(body["messages"][1]["content"])
-            self.assertEqual(set(prompt), {"metadata", "threads", "warnings", "raw_preview", "total_threads"})
+            self.assertEqual(set(prompt), {"metadata", "threads", "warnings", "raw_preview", "total_threads",
+                                           "unassigned_rows", "comment_history"})
             self.assertEqual(prompt["total_threads"], len(prompt["threads"]))
             self.assertTrue(prompt["raw_preview"])
             self.assertEqual(connection.request.call_count, 4)
@@ -948,13 +1074,10 @@ class ParserTest(unittest.TestCase):
         workbook.close()
         result = parse_document(self.xlsx)
         thread, = result.threads
-        self.assertEqual(thread.turns[1].buyer_comment, "First request")
-        self.assertEqual(thread.turns[1].builder_reply, "First reply")
-        self.assertEqual(thread.turns[0].buyer_comment, "Lead text")
-        self.assertEqual(thread.turns[0].builder_reply, "")
-        self.assertEqual(thread.turns[2].buyer_comment, "")
-        self.assertEqual(thread.turns[2].builder_reply, "Second reply")
-        self.assertIn("ambiguous rounds", result.warnings[0])
+        turn, = thread.turns
+        self.assertEqual(turn.buyer_comment, "Lead text\na) First request")
+        self.assertEqual(turn.builder_reply, "a) First reply\nb) Second reply")
+        self.assertEqual(turn.round_label, "")
 
     def test_incremental_index_retains_threads_and_cleans_stale_matches(self):
         _write_excel(self.xlsx)
@@ -974,7 +1097,7 @@ class ParserTest(unittest.TestCase):
             self.assertEqual(len(database.search(db, '"pump capacity"', 20)), 1)
             self.xlsx.write_bytes(original_bytes)
             workbook = load_workbook(self.xlsx)
-            workbook["PCF"]["B4"] = "1st: Check pressure"
+            workbook["PCF"]["C4"] = "Check pressure"
             workbook.save(self.xlsx)
             workbook.close()
             self.assertEqual(ingest(db, self.root).parsed, 1)
