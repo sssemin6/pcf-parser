@@ -33,7 +33,8 @@ _INLINE_ROUND = re.compile(
     r"^[ \t]*\(?(?P<label>[a-z]\)|\d{1,3}(?:st|nd|rd|th)\b(?=[ \t]*(?:[:)–.\-]|\r?\n))\)?)"
     r"[. \t:–-]*", re.I | re.M,
 )
-_NUMBER = re.compile(r"[A-Za-z0-9]+(?:[./-][A-Za-z0-9]+)*\.?\)?")
+_NUMBER = re.compile(r"(?=[A-Za-z0-9./-]*[0-9])[A-Za-z0-9]+(?:[./-][A-Za-z0-9]+)*\.?\)?")
+_RESERVED_NUMBERS = {"rev", "org", "no", "item", "total"}
 _FOLLOW_UP = re.compile(r"^(?:the\s+)?(?:builder|yard)\s+(?:is\s+)?look(?:s|ing)?\s+forward\s+to\b", re.I)
 _HULL_VALUE = r"[A-Z0-9]+(?:[ \t]*[./-][ \t]*[A-Z0-9]+)*"
 _HULL_INLINE = re.compile(
@@ -181,7 +182,7 @@ class _Part:
     attachments: tuple[str, ...] = ()
 
 
-def _parts(cell: Cell, *, split_rounds: bool = True, allow_numeric_rounds: bool = True) -> list[_Part]:
+def _parts(cell: Cell, *, split_rounds: bool = True, round_family: str = "") -> list[_Part]:
     if not (cell.text or cell.has_image or cell.attachments):
         return []
     markers = _INLINE_ROUND.finditer(cell.text) if split_rounds else ()
@@ -189,7 +190,7 @@ def _parts(cell: Cell, *, split_rounds: bool = True, allow_numeric_rounds: bool 
     start = 0
     label = ""
     for marker in markers:
-        if not allow_numeric_rounds and marker["label"][0].isdigit():
+        if round_family and _round_key(marker["label"])[0] != round_family:
             continue
         text = cell.text[start:marker.start()].strip()
         if text or label:
@@ -205,14 +206,13 @@ def _parts(cell: Cell, *, split_rounds: bool = True, allow_numeric_rounds: bool 
     return parts
 
 
-def _side_parts(cells: list[Cell], seen: set[object], *, allow_numeric_rounds: bool) -> list[_Part]:
+def _side_parts(cells: list[Cell], seen: set[object], *, round_family: str) -> list[_Part]:
     parts: list[_Part] = []
     label = ""
     explicit_label = False
     for index, cell in enumerate(cells):
         marker = _ROUND.fullmatch(cell.text) if not explicit_label else None
-        if marker and not allow_numeric_rounds and marker["label"][0].isdigit():
-            # A standalone number in the left subcolumn is still an explicit round label.
+        if marker and round_family and _round_key(marker["label"])[0] != round_family:
             if index != 0 or len(cells) == 1:
                 marker = None
         if marker:
@@ -223,7 +223,7 @@ def _side_parts(cells: list[Cell], seen: set[object], *, allow_numeric_rounds: b
         seen.add(cell.origin)
         if marker:
             cell = Cell(origin=cell.origin, has_image=cell.has_image, attachments=cell.attachments)
-        for part in _parts(cell, split_rounds=not explicit_label, allow_numeric_rounds=allow_numeric_rounds):
+        for part in _parts(cell, split_rounds=not explicit_label, round_family=round_family):
             label = part.label or label
             part.label = label
             if parts and _round_key(parts[-1].label) == _round_key(label):
@@ -285,6 +285,7 @@ class _ThreadState:
     thread: Thread
     seen: set[object] = field(default_factory=set)
     turns_by_round: dict[tuple[str, int], list[Turn]] = field(default_factory=dict)
+    round_family: str = ""
 
     def _add_turn(self, turn: Turn) -> None:
         key = _round_key(turn.round_label)
@@ -302,10 +303,21 @@ class _ThreadState:
         self.thread.turns.append(turn)
 
     def add(self, buyer: list[Cell], builder: list[Cell], round_label: str) -> bool:
-        families = {family for family, _ in self.turns_by_round}
-        allow_numeric_rounds = families != {"letter"}
-        left_parts = _side_parts(buyer, self.seen, allow_numeric_rounds=allow_numeric_rounds)
-        right_parts = _side_parts(builder, self.seen, allow_numeric_rounds=allow_numeric_rounds)
+        if not self.round_family:
+            # Prefer dedicated round cells over markers embedded in the comment text.
+            labels = [round_label]
+            for side in (buyer, builder):
+                if len(side) > 1 and _ROUND.fullmatch(side[0].text):
+                    labels.append(side[0].text)
+            for cell in buyer + builder:
+                if cell.origin not in self.seen:
+                    marker = _ROUND.fullmatch(cell.text) or _INLINE_ROUND.search(cell.text)
+                    if marker:
+                        labels.append(marker["label"])
+            self.round_family = next((family for label in labels
+                                      if (family := _round_key(label)[0]) in {"number", "letter"}), "")
+        left_parts = _side_parts(buyer, self.seen, round_family=self.round_family)
+        right_parts = _side_parts(builder, self.seen, round_family=self.round_family)
         pairs = _join_parts(left_parts, right_parts)
         for left, right in pairs:
             label = (left and left.label) or (right and right.label) or round_label
@@ -313,7 +325,7 @@ class _ThreadState:
             files = tuple(dict.fromkeys((left.attachments if left else ()) + (right.attachments if right else ())))
             self._add_turn(Turn(label, _with_tags(left), _with_tags(right), image, files))
         unmatched = left_parts and right_parts and any(left is None or right is None for left, right in pairs)
-        ambiguous = allow_numeric_rounds and any(len(cell.text) >= 500 and len(parts) <= 1 and re.search(
+        ambiguous = self.round_family != "letter" and any(len(cell.text) >= 500 and len(parts) <= 1 and re.search(
             r"\b\d+(?:st|nd|rd|th)\b.*\b\d+(?:st|nd|rd|th)\b", cell.text, re.I | re.S
         ) for cells, parts in ((buyer, left_parts), (builder, right_parts)) if parts for cell in cells)
         return bool(unmatched or ambiguous)
@@ -339,6 +351,8 @@ def _parse_table(table: Table) -> tuple[list[Thread], list[str], str]:
         builder = _row_cells(row, columns["builder"])
         status = _field(row, columns, "status")
         round_label = _field(row, columns, "round")
+        if _normalize(number).rstrip(". )") in _RESERVED_NUMBERS:
+            continue
         if number:
             if not _NUMBER.fullmatch(number):
                 current = None

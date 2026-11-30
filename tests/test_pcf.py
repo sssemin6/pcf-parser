@@ -170,6 +170,58 @@ class ParserTest(unittest.TestCase):
         self.assertIn("Inspection complete", thread.turns[1].builder_reply)
         self.assertTrue(thread.turns[1].has_image)
 
+    def test_excel_rejects_metadata_rows_as_comment_numbers(self):
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.append(["REV", "ORG."])
+        sheet.append(_HEADERS)
+        for label in ("REV", "ORG.", "NO.", "ITEM", "TOTAL", "AB-CD"):
+            sheet.append([label, "100"])
+        for number in ("1", "1-a", "1.2", "A-1"):
+            sheet.append([number, "Verify coating", "Verified"])
+        workbook.save(self.xlsx)
+        workbook.close()
+        threads = parse_document(self.xlsx).threads
+        self.assertEqual([thread.comment_no for thread in threads], ["1", "1-a", "1.2", "A-1"])
+        self.assertTrue(all(thread.turns[0].buyer_comment == "Verify coating" for thread in threads))
+
+    def test_excel_numeric_rounds_preserve_lettered_sublists(self):
+        items = "a) item one\nb) item two"
+        for split in (False, True):
+            with self.subTest(split=split):
+                workbook = Workbook()
+                sheet = workbook.active
+                if split:
+                    sheet.append(_SPLIT_HEADERS)
+                    sheet.merge_cells("B1:C1")
+                    sheet.merge_cells("D1:E1")
+                    sheet.append(["1", "1st", items, "1st", "Agreed"])
+                    sheet.append([None, "2nd", items, "2nd", "Verified"])
+                    sheet.append([None, None, "b)", None, "Retain the standalone subitem marker"])
+                else:
+                    sheet.append(_HEADERS)
+                    sheet.append(["1", f"1st: {items}\n2nd: {items}", "1st: Agreed\n2nd: Verified"])
+                    sheet.append([None, "b)", "Retain the standalone subitem marker"])
+                workbook.save(self.xlsx)
+                workbook.close()
+                turns = parse_document(self.xlsx).threads[0].turns
+                self.assertEqual([turn.round_label for turn in turns], ["1st", "2nd", ""])
+                self.assertEqual([turn.buyer_comment for turn in turns], [items, items, "b)"])
+
+    def test_word_first_lettered_round_preserves_numeric_coating_text(self):
+        word = make_word()
+        word.add_table(rows=1, cols=1).cell(0, 0).text = "Plan Title: Painting Spec"
+        table = word.add_table(rows=2, cols=len(_HEADERS))
+        coats = "1st coat: epoxy\n2nd: polyurethane"
+        rows = (_HEADERS, ("1", f"a) {coats}\nb) Confirm finish", "a) Agreed\nb) Verified", "Closed"))
+        for row, values in zip(table.rows, rows):
+            for cell, value in zip(row.cells, values):
+                cell.text = value
+        word.save(self.docx)
+        turns = parse_document(self.docx).threads[0].turns
+        self.assertEqual([turn.round_label for turn in turns], ["a)", "b)"])
+        self.assertEqual(turns[0].buyer_comment, coats)
+
     def test_excel_embedded_attachment_is_tagged_at_its_anchor(self):
         source = self.root / "source.xlsx"
         workbook = Workbook()
@@ -289,8 +341,23 @@ class ParserTest(unittest.TestCase):
             row = db.execute("SELECT hull_no, ship_type, rev_no FROM pcf_documents WHERE file_path = ?",
                              (str(self.docx),)).fetchone()
             self.assertEqual(tuple(row), ("3228/3229", "7,000 TEU CONTAINER", "100"))
+            for revision_cells in (("Rev No. ORI",), ("Rev No.: ORI",), ("Rev No.", "ORI")):
+                with self.subTest(revision_cells=revision_cells):
+                    workbook = Workbook()
+                    sheet = workbook.active
+                    sheet.append(revision_cells)
+                    sheet.append(_HEADERS)
+                    sheet.append(["1", "Check the first issue", "Verified"])
+                    workbook.save(self.xlsx)
+                    workbook.close()
+                    excel = parse_document(self.xlsx)
+                    self.assertEqual(excel.metadata["rev_no"], "ORI")
+                    database.save(db, self.xlsx, "excel-hash", "xlsx", excel, force=True)
+                    saved = db.execute("SELECT rev_no FROM pcf_documents WHERE file_path = ?",
+                                       (str(self.xlsx),)).fetchone()
+                    self.assertEqual(saved[0], "ORI")
         with closing(database.connect(self.db_path)) as db:
-            self.assertEqual(db.execute("SELECT count(*) FROM pcf_documents").fetchone()[0], 2)
+            self.assertEqual(db.execute("SELECT count(*) FROM pcf_documents").fetchone()[0], 3)
 
     def test_painting_spec_cover_metadata_with_mixed_cell_layouts(self):
         for cover, neighbor, below, revision, revision_value, ship in (
@@ -440,7 +507,7 @@ class ParserTest(unittest.TestCase):
             self.assertEqual(main(["parse", str(self.root), "--out", str(parsed)]), 0)
             cached_path = parsed / "example.xlsx.json"
             legacy = json.loads(cached_path.read_text(encoding="utf-8"))
-            legacy["schema_version"] = 1
+            legacy["schema_version"] = 2
             legacy["metadata"]["hull_no"] = None
             cached_path.write_text(json.dumps(legacy), encoding="utf-8")
             self.assertEqual(main(["parse", str(self.root), "--out", str(parsed)]), 0)
@@ -459,7 +526,9 @@ class ParserTest(unittest.TestCase):
             self.assertEqual(body["max_tokens"], 4096)
             instructions = body["messages"][0]["content"]
             for rule in ("has_image: true", "[IMAGE_ATTACHED]", "attachments: []",
-                         "image_attachment_mismatch", 'reviewer_initial: ""'):
+                         "image_attachment_mismatch", 'reviewer_initial: ""', "Initial cell is blank",
+                         "metadata.approval_status", "null is valid", "every thread is CLOSED",
+                         "Comment History", "Buyer Ref. No.", "Builder Ref. No."):
                 self.assertIn(rule, instructions)
             prompt = json.loads(body["messages"][1]["content"])
             self.assertEqual(set(prompt), {"metadata", "threads", "warnings", "raw_preview", "total_threads"})
