@@ -376,8 +376,8 @@ class _ThreadState:
 def _has_subcolumn(row: dict[int, Cell], columns: tuple[int, ...]) -> bool:
     if len(columns) < 2 or (left := row.get(columns[0])) is None:
         return False
-    right = row.get(columns[1])
-    return right is None or left.origin != right.origin
+    # A round label can span several columns, but it must leave room for a separate body cell.
+    return any(column not in row or row[column].origin != left.origin for column in columns[1:])
 
 
 def _round_subcolumns(table: Table) -> dict[int, set[str]]:

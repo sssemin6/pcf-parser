@@ -589,6 +589,69 @@ class ParserTest(unittest.TestCase):
         self.assertIn("duplicate comment number 1 in REV 000", duplicates[0])
         self.assertEqual(document.unassigned_rows, [])
 
+    def test_pipeline_discards_template_threads_with_merged_round_labels(self):
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.title = "PCF form"
+
+        def header():
+            sheet.append(["No.", "Buyer Comment", None, None, "Builder Reply", None, None, "Status"])
+            row = sheet.max_row
+            for first, last in ((2, 4), (5, 7)):
+                sheet.merge_cells(start_row=row, end_row=row, start_column=first, end_column=last)
+
+        def add_turn(number, label, buyer=None, builder=None):
+            sheet.append([number, label, None, buyer, label, None, builder, "Open"])
+            row = sheet.max_row
+            for first, last in ((2, 3), (5, 6)):
+                sheet.merge_cells(start_row=row, end_row=row, start_column=first, end_column=last)
+
+        header()
+        originals = []
+        for number in range(1, 17):
+            buyer = "1st" if number == 1 else f"Buyer message {number}"
+            builder = "(A) Quoted reply" if number == 1 else f"Builder message {number}\nAttachment: plan.pdf"
+            add_turn(number, "1st", buyer, builder)
+            originals.append((buyer, builder))
+        add_turn(None, "2nd")
+        sheet.add_image(ExcelImage(_picture()), f"G{sheet.max_row}")
+        header()
+        for number in range(1, 4):
+            first_row = sheet.max_row + 1
+            for offset, label in enumerate(("1st", "2nd", "3rd")):
+                add_turn(number if offset == 0 else None, label)
+            sheet.merge_cells(start_row=first_row, end_row=sheet.max_row, start_column=1, end_column=1)
+        workbook.save(self.xlsx)
+        workbook.close()
+
+        output = self.root / "force-output"
+        with patch("pcf_parser.review.GatewayClient.from_env") as gateway, redirect_stdout(StringIO()):
+            gateway.return_value.model = "fixture"
+            gateway.return_value.complete.return_value = {
+                "verdict": "PASS", "metadata_issues": [], "thread_issues": [], "parser_fix_suggestions": []
+            }
+            self.assertEqual(main(["pipeline", str(self.root), "--out", str(output), "--force"]), 0)
+        result = json.loads((output / "parsed" / "example.xlsx.json").read_text(encoding="utf-8"))
+        threads = result["threads"]
+        self.assertEqual(len(threads), 16)
+        self.assertEqual([thread["comment_no"] for thread in threads], [str(n) for n in range(1, 17)])
+        self.assertEqual(result["unassigned_rows"], [])
+        self.assertFalse(any("duplicate comment number" in warning for warning in result["warnings"]))
+        for thread, (buyer, builder) in zip(threads, originals):
+            turn = thread["turns"][0]
+            self.assertEqual(turn["round_label"], "1st")
+            self.assertEqual(turn["buyer_comment"], buyer)
+            if buyer == "1st":
+                self.assertEqual(turn["builder_reply"], builder)
+                self.assertEqual(turn["attachments"], [])
+            else:
+                self.assertEqual(turn["builder_reply"], builder + "\n[FILE_ATTACHED: plan.pdf]")
+                self.assertEqual(turn["attachments"], ["plan.pdf"])
+        image_turn = threads[-1]["turns"][1]
+        self.assertEqual(image_turn["round_label"], "2nd")
+        self.assertEqual(image_turn["attachments"], ["xl/media/image1.png"])
+        self.assertTrue(image_turn["has_image"])
+
     def test_excel_drawing_status_controls_and_count_formula_cache(self):
         from xml.etree import ElementTree
 
@@ -791,7 +854,7 @@ class ParserTest(unittest.TestCase):
             self.assertEqual(main(["parse", str(self.root), "--out", str(parsed)]), 0)
             cached_path = parsed / "example.xlsx.json"
             legacy = json.loads(cached_path.read_text(encoding="utf-8"))
-            legacy["schema_version"] = 6
+            legacy["schema_version"] = 7
             legacy["metadata"]["hull_no"] = None
             cached_path.write_text(json.dumps(legacy), encoding="utf-8")
             self.assertEqual(main(["parse", str(self.root), "--out", str(parsed)]), 0)
