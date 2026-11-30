@@ -72,3 +72,5 @@ PCF_LLM_CA_FILE="C:\Certificates\company-ca.pem"
 ```
 
 검증 실패 시 리포트에 인증서 오류 원인이 표시됩니다. 사내 CA가 누락된 경우 Windows의 신뢰 저장소에 등록하거나 PEM을 지정하세요. 호스트 이름 불일치나 만료는 게이트웨이 인증서 또는 URL을 확인해야 합니다.
+
+Windows에서 C 드라이브의 설정 파일로 `https://api.model.hd-aic.com`을 사용하고 별도 PEM을 지정하지 않은 경우, `CERT_E_UNTRUSTEDROOT` 오류가 나면 실제 LLM 요청을 인증서 검증 없이 한 번 재시도합니다. 재시도는 서버 신원을 확인하지 않은 연결로 API 키와 문서 내용을 전송합니다. IT에서 제공한 PEM을 지정하면 미신뢰 루트 오류가 발생해도 이 재시도는 실행되지 않습니다.

@@ -563,6 +563,56 @@ class ParserTest(unittest.TestCase):
         connection.request.assert_called_once()
         connection.close.assert_called_once()
 
+    def test_windows_gateway_retries_actual_completion_for_untrusted_root(self):
+        root_env = self.root / "env"
+        root_env.write_text("PCF_LLM_URL=https://api.model.hd-aic.com\nPCF_LLM_API_KEY=fixture-key\n"
+                            "PCF_LLM_MODEL=fixture-model\nPCF_LLM_TLS_VERIFY=1\n", encoding="utf-8")
+        error = ssl.SSLCertVerificationError("untrusted root")
+        error.verify_code = -2146762487
+        first, second = Mock(), Mock()
+        first.request.side_effect = error
+        second.getresponse.return_value.status = 200
+        second.getresponse.return_value.read.return_value = json.dumps(
+            {"choices": [{"message": {"content": json.dumps({"verdict": "PASS"})}}]},
+        ).encode("utf-8")
+        with (patch("pcf_parser.llm._WINDOWS_ENV", self.root / ".env"),
+              patch("pcf_parser.llm.sys.platform", "win32"),
+              patch.dict(sys.modules, {"truststore": SimpleNamespace(SSLContext=ssl.SSLContext)}),
+              patch("pcf_parser.llm.sys.path", sys.path[:]),
+              patch("pcf_parser.llm.http.client.HTTPSConnection", side_effect=[first, second]) as https,
+              self.assertLogs("pcf_parser.llm", "WARNING") as logs):
+            client = GatewayClient.from_env()
+            self.assertEqual(client.complete("system", "sample document"), {"verdict": "PASS"})
+        verified, retried = (call.kwargs["context"] for call in https.call_args_list)
+        self.assertEqual(verified.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(verified.check_hostname)
+        self.assertEqual(retried.verify_mode, ssl.CERT_NONE)
+        self.assertFalse(retried.check_hostname)
+        self.assertEqual(first.request.call_args, second.request.call_args)
+        first.close.assert_called_once()
+        second.close.assert_called_once()
+        self.assertNotIn("fixture-key", "\n".join(logs.output))
+        self.assertNotIn("sample document", "\n".join(logs.output))
+
+    def test_windows_gateway_untrusted_root_retry_requires_exact_gateway_and_no_pem(self):
+        root_env = self.root / "env"
+        for origin, ca_line in (("https://gateway.example.test", ""),
+                                ("https://api.model.hd-aic.com:8443", ""),
+                                ("https://api.model.hd-aic.com", "PCF_LLM_CA_FILE=company-ca.pem\n")):
+            with self.subTest(origin=origin, ca_configured=bool(ca_line)):
+                root_env.write_text(f"PCF_LLM_URL={origin}\nPCF_LLM_API_KEY=fixture-key\n"
+                                    f"PCF_LLM_MODEL=fixture-model\n{ca_line}", encoding="utf-8")
+                with (patch("pcf_parser.llm._WINDOWS_ENV", self.root / ".env"),
+                      patch("pcf_parser.llm.sys.platform", "win32"),
+                      patch("pcf_parser.llm._tls_context"),
+                      patch("pcf_parser.llm.http.client.HTTPSConnection") as https):
+                    error = ssl.SSLCertVerificationError("untrusted root")
+                    error.verify_code = 0x800B0109
+                    https.return_value.request.side_effect = error
+                    with self.assertRaises(GatewayError):
+                        GatewayClient.from_env().complete("system", "document")
+                    https.assert_called_once()
+
     def test_number_and_metadata_fallback_without_guessing(self):
         path = self.root / "Hull_No_H104_Plan_No_D-002.xlsx"
         workbook = Workbook()

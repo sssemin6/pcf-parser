@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 import http.client
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -18,6 +19,9 @@ _ENV_NAME = "pcf-llm.env"
 _WINDOWS_ENV = Path(r"C:\.env") if os.name == "nt" else None
 _QUOTED_VALUE = re.compile(r"""(?:"([^"]*)"|'([^']*)')\s*(?:#.*)?""")
 _TRUSTSTORE_WHEEL = Path(__file__).with_name("_vendor") / "truststore-0.10.5-py3-none-any.whl"
+_HD_GATEWAY = "api.model.hd-aic.com"
+_CERT_E_UNTRUSTEDROOT = 0x800B0109
+_LOG = logging.getLogger(__name__)
 
 
 class GatewayError(RuntimeError):
@@ -72,7 +76,12 @@ def completion_json(content: str) -> dict:
 
 
 def _tls_context(verify: str, ca_file: str) -> ssl.SSLContext:
-    if verify == "1" and not ca_file and sys.platform == "win32":
+    if verify == "0":
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        return context
+    if not ca_file and sys.platform == "win32":
         bundled = str(_TRUSTSTORE_WHEEL)
         if _TRUSTSTORE_WHEEL.is_file() and bundled not in sys.path:
             sys.path.insert(0, bundled)
@@ -87,9 +96,6 @@ def _tls_context(verify: str, ca_file: str) -> ssl.SSLContext:
     context = ssl.create_default_context()
     if ca_file:
         context.load_verify_locations(cafile=ca_file)
-    if verify == "0":
-        context.check_hostname = False
-        context.verify_mode = ssl.CERT_NONE
     return context
 
 
@@ -101,6 +107,7 @@ class GatewayClient:
     key: str
     context: ssl.SSLContext
     timeout: float = 120
+    retry_untrusted_root: bool = False
 
     @classmethod
     def from_env(cls) -> "GatewayClient":
@@ -167,7 +174,24 @@ class GatewayClient:
                 "Could not load the gateway TLS configuration. "
                 "Check that PCF_LLM_CA_FILE points to a readable PEM CA bundle."
             ) from None
-        return cls(endpoint.hostname, port or 443, model, key, context)
+        retry_untrusted_root = (
+            sys.platform == "win32" and windows_settings is not None and endpoint.hostname == _HD_GATEWAY
+            and (port or 443) == 443 and verify == "1" and not ca_file
+        )
+        return cls(endpoint.hostname, port or 443, model, key, context, retry_untrusted_root=retry_untrusted_root)
+
+    def _request(self, body: bytes, context: ssl.SSLContext) -> bytes:
+        connection = http.client.HTTPSConnection(self.host, self.port, timeout=self.timeout, context=context)
+        try:
+            connection.request("POST", _CHAT, body=body, headers={
+                "Authorization": f"Bearer {self.key}", "Content-Type": "application/json", "Accept": "application/json",
+            })
+            response = connection.getresponse()
+            if response.status != 200:
+                raise GatewayError(f"LLM gateway returned HTTP {response.status}.")
+            return response.read(_MAX_RESPONSE + 1)
+        finally:
+            connection.close()
 
     def complete(self, instructions: str, prompt: str) -> dict:
         body = json.dumps({
@@ -176,15 +200,17 @@ class GatewayClient:
             "temperature": 0,
             "stream": False,
         }, ensure_ascii=False).encode("utf-8")
-        connection = http.client.HTTPSConnection(self.host, self.port, timeout=self.timeout, context=self.context)
         try:
-            connection.request("POST", _CHAT, body=body, headers={
-                "Authorization": f"Bearer {self.key}", "Content-Type": "application/json", "Accept": "application/json",
-            })
-            response = connection.getresponse()
-            if response.status != 200:
-                raise GatewayError(f"LLM gateway returned HTTP {response.status}.")
-            payload = response.read(_MAX_RESPONSE + 1)
+            try:
+                payload = self._request(body, self.context)
+            except ssl.SSLCertVerificationError as exc:
+                code = getattr(exc, "verify_code", None)
+                if (not self.retry_untrusted_root or not isinstance(code, int)
+                        or (code & 0xFFFFFFFF) != _CERT_E_UNTRUSTEDROOT):
+                    raise
+                _LOG.warning("Retrying HTTPS to %s with certificate verification disabled after CERT_E_UNTRUSTEDROOT.",
+                             self.host)
+                payload = self._request(body, _tls_context("0", ""))
         except ssl.SSLCertVerificationError as exc:
             reason = getattr(exc, "verify_message", None) or "certificate validation failed"
             raise GatewayError(
@@ -195,8 +221,6 @@ class GatewayClient:
             ) from None
         except (OSError, http.client.HTTPException, ValueError) as exc:
             raise GatewayError(f"LLM gateway request failed ({type(exc).__name__}).") from None
-        finally:
-            connection.close()
         if len(payload) > _MAX_RESPONSE:
             raise GatewayError("LLM response exceeded the size limit.")
         try:
