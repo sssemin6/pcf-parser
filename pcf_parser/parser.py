@@ -12,6 +12,7 @@ class ParseError(ValueError):
 
 _METADATA = {
     "hull_no": r"hull\s*(?:no\.?|number)",
+    "rev_no": r"rev(?:ision)?\.?\s*(?:no\.?|number)?",
     "ship_type": r"(?:ship|vessel)\s*type",
     "plan_title": r"(?:plan|drawing)\s*title",
     "plan_no": r"(?:plan|drawing)\s*(?:no\.?|number)",
@@ -24,18 +25,23 @@ _COLUMN = {
     "builder": r"(?:builder|yard)(?:['’]s|s)?\s+(?:repl(?:y|ies)|responses?)",
     "status": r"status|remarks?",
     "round": r"round(?:\s+no\.?)?|revision|rev\.?",
-    "initial": r"(?:reviewer(?:'s)?\s+)?initials?",
+    "initial": r"(?:(?:reviewer|buyer|owner|class)(?:['’]s|s)?\s+)?initials?",
 }
-_ROUND = re.compile(r"^\s*\(?(?P<label>[a-z]\)|\d{1,3}(?:st|nd|rd|th)\b\)?)[.\s:–-]*", re.I | re.M)
+_ROUND_LABEL = r"[a-z]\)|\d{1,3}(?:st|nd|rd|th)\b\)?"
+_ROUND = re.compile(rf"[ \t]*\(?(?P<label>{_ROUND_LABEL})[.\s:–-]*", re.I)
+_INLINE_ROUND = re.compile(
+    r"^[ \t]*\(?(?P<label>[a-z]\)|\d{1,3}(?:st|nd|rd|th)\b(?=[ \t]*(?:[:)–.\-]|\r?$))\)?)"
+    r"[. \t:–-]*", re.I | re.M,
+)
 _NUMBER = re.compile(r"[A-Za-z0-9]+(?:[./-][A-Za-z0-9]+)*\.?\)?")
 _FOLLOW_UP = re.compile(r"^(?:the\s+)?(?:builder|yard)\s+(?:is\s+)?look(?:s|ing)?\s+forward\s+to\b", re.I)
 _HULL_INLINE = re.compile(
-    r"hull\s*(?:no\.?|number)(?:[ \t]*[:：][ \t]*|[ \t]+)(?=[\w /-]*\d)"
-    r"([A-Z0-9]+(?:[ \t]*[/-][ \t]*[A-Z0-9]+)*)", re.I,
+    r"hull\s*(?:no\.?|number)(?:\s*[:：]\s*|\s+)(?=[\w ./-]*\d)"
+    r"([A-Z0-9]+(?:[ \t]*[./-][ \t]*[A-Z0-9]+)*)(?=[ \t]*(?:\r?\n|$))", re.I,
 )
 _SHIP_DESCRIPTION = re.compile(
-    r"(?:\d[\d,.]*\s*(?:CBM|M[³3]|DWT|TEU)\s+.{0,100}|(?:LNG|LPG|VLCC|BULK|CONTAINER|OIL|CHEMICAL)\s+.{0,50})"
-    r"\b(?:CARRIER|TANKER|SHIP|VESSEL)\b.*", re.I,
+    r".*\b(?:CBM|M[³3]|DWT|TEU|LNG|LPG|VLCC|PCTC|BULK|CONTAINER|CARRIER|TANKER|SHIP|VESSEL)\b.*",
+    re.I,
 )
 _APPROVAL = {label.casefold(): label for label in ("Approved", "Approved with comments", "Not approved", "Noted")}
 _CHECK = {"x", "✓", "✔", "v", "o"}
@@ -64,17 +70,21 @@ def _metadata(table: Table, limit: int | None) -> dict[str, str]:
         for position, (column, cell) in enumerate(cells):
             if not cell.text:
                 continue
-            lines = cell.text.splitlines()
-            hull = _HULL_INLINE.fullmatch(lines[0].strip())
+            text = cell.text.strip()
+            lines = text.splitlines()
+            hull = _HULL_INLINE.match(text)
             if hull:
                 found.setdefault("hull_no", re.sub(r"\s*([/-])\s*", r"\1", hull[1]))
             if not ship_fallback and (hull or re.fullmatch(_METADATA["hull_no"], _normalize(lines[0]))):
                 below = table.rows.get(index + 1, {}) if limit is None or index + 1 < limit else {}
-                first_line = [below[c].text.splitlines()[0].strip() for c in sorted(below)
-                              if c >= column and below[c].origin != cell.origin and below[c].text]
+                below_lines = [line.strip() for c in sorted(below)
+                              if c >= column and below[c].origin != cell.origin
+                              for line in below[c].text.splitlines()]
+                description = text[hull.end():].splitlines() if hull else lines[1:]
                 ship_fallback = next(
-                    (value for value in [*(line.strip() for line in lines[1:]), *first_line]
-                     if _SHIP_DESCRIPTION.fullmatch(value)), "",
+                    (value for value in [*(line.strip() for line in description), *below_lines]
+                     if _SHIP_DESCRIPTION.fullmatch(value)
+                     and not re.fullmatch(_METADATA["ship_type"], _normalize(value))), "",
                 )
             approval = _APPROVAL.get(_normalize(cell.text))
             if approval and not checked_approval:
@@ -86,9 +96,12 @@ def _metadata(table: Table, limit: int | None) -> dict[str, str]:
                 if field_name in found:
                     continue
                 match = re.fullmatch(rf"(?:{pattern})\s*[:：]\s*(.+)", cell.text, re.I)
+                is_label = re.fullmatch(pattern, _normalize(cell.text))
+                if not match and not is_label and field_name == "rev_no":
+                    match = re.fullmatch(rf"(?:{pattern})\s+([A-Z0-9][A-Z0-9./-]*)", cell.text, re.I)
                 if match:
                     found[field_name] = match[1].strip()
-                elif re.fullmatch(pattern, _normalize(cell.text)):
+                elif is_label:
                     edge = column
                     for next_column, neighbor in cells[position + 1:]:
                         if neighbor.origin == cell.origin:
@@ -148,10 +161,10 @@ class _Part:
     attachments: tuple[str, ...] = ()
 
 
-def _parts(cell: Cell) -> list[_Part]:
+def _parts(cell: Cell, *, split_rounds: bool = True) -> list[_Part]:
     if not (cell.text or cell.has_image or cell.attachments):
         return []
-    markers = list(_ROUND.finditer(cell.text))
+    markers = _INLINE_ROUND.finditer(cell.text) if split_rounds else ()
     parts = []
     start = 0
     label = ""
@@ -173,16 +186,18 @@ def _parts(cell: Cell) -> list[_Part]:
 def _side_parts(cells: list[Cell], seen: set[object]) -> list[_Part]:
     parts: list[_Part] = []
     label = ""
+    explicit_label = False
     for cell in cells:
-        marker = _ROUND.fullmatch(cell.text)
+        marker = _ROUND.fullmatch(cell.text) if not explicit_label else None
         if marker:
+            explicit_label = True
             label = marker["label"].casefold()
         if cell.origin in seen:
             continue
         seen.add(cell.origin)
         if marker:
             cell = Cell(origin=cell.origin, has_image=cell.has_image, attachments=cell.attachments)
-        for part in _parts(cell):
+        for part in _parts(cell, split_rounds=not explicit_label):
             label = part.label or label
             part.label = label
             if parts and _round_key(parts[-1].label) == _round_key(label):
@@ -409,3 +424,4 @@ def search_text(thread: Thread) -> str:
         for text in (turn.buyer_comment, turn.builder_reply):
             passages.extend(line for line in text.splitlines() if line.strip() and not _ADMIN.fullmatch(line.strip()))
     return "\n".join(passages)
+

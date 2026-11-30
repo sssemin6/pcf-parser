@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS pcf_documents (
     plan_no TEXT,
     comment_party TEXT,
     approval_status TEXT,
+    rev_no TEXT,
     parse_method TEXT NOT NULL DEFAULT 'rule',
     parsed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
@@ -95,6 +96,9 @@ def connect(path: Path, *, create: bool = True) -> sqlite3.Connection:
             db.executescript(_SCHEMA)
             with db:
                 db.execute("BEGIN IMMEDIATE")
+                document_columns = {row["name"] for row in db.execute("PRAGMA table_info(pcf_documents)")}
+                if "rev_no" not in document_columns:
+                    db.execute("ALTER TABLE pcf_documents ADD COLUMN rev_no TEXT")
                 columns = _thread_columns(db)
                 if "initial" in columns and "initial_comment" not in columns:
                     db.execute("ALTER TABLE pcf_threads RENAME COLUMN initial TO initial_comment")
@@ -120,12 +124,12 @@ def save(db: sqlite3.Connection, path: Path, file_hash: str, file_type: str, doc
             return False
         db.execute("""
             INSERT INTO pcf_documents (file_path, file_hash, file_type, hull_no, ship_type,
-                                       plan_title, plan_no, comment_party, approval_status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                       plan_title, plan_no, comment_party, approval_status, rev_no)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(file_path) DO UPDATE SET file_hash = excluded.file_hash, file_type = excluded.file_type,
                 hull_no = excluded.hull_no, ship_type = excluded.ship_type, plan_title = excluded.plan_title,
                 plan_no = excluded.plan_no, comment_party = excluded.comment_party,
-                approval_status = excluded.approval_status, parse_method = 'rule', parsed_at = CURRENT_TIMESTAMP
+                approval_status = excluded.approval_status, rev_no = excluded.rev_no, parse_method = 'rule', parsed_at = CURRENT_TIMESTAMP
         """, (str(path), file_hash, file_type, *(document.metadata.get(key) for key in METADATA_FIELDS)))
         doc_id = db.execute("SELECT doc_id FROM pcf_documents WHERE file_path = ?", (str(path),)).fetchone()[0]
         db.execute("DELETE FROM pcf_threads WHERE doc_id = ?", (doc_id,))
@@ -217,3 +221,4 @@ def search(db: sqlite3.Connection, query: str, limit: int) -> list[dict]:
             "attachments": json.loads(row["attachments"]),
         })
     return list(results.values())
+

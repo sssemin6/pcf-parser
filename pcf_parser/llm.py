@@ -63,7 +63,7 @@ def _file_settings() -> list[dict[str, str]]:
     return [settings for path in paths if (settings := _read_settings(path)) is not None]
 
 
-def completion_json(content: str | list) -> dict:
+def _message_text(content: str | list) -> str:
     if isinstance(content, list):
         content = "".join(
             block["text"] for block in content
@@ -71,18 +71,28 @@ def completion_json(content: str | list) -> dict:
         )
     if not isinstance(content, str):
         raise GatewayError("LLM response has no message content.")
-    fence = _FENCE.fullmatch(content)
+    return content
+
+
+def completion_json(content: str | list) -> dict:
+    content = _message_text(content)
     try:
-        data = json.loads(fence[1] if fence else content)
+        data = json.loads(content)
     except ValueError:
         visible = _THINKING.sub("", content)
-        first, last = visible.find("{"), visible.rfind("}")
-        if first < 0 or last < first:
-            raise GatewayError("LLM message is not valid JSON.") from None
+        fence = _FENCE.search(visible)
         try:
-            data = json.loads(visible[first:last + 1])
+            if not fence:
+                raise ValueError
+            data = json.loads(fence[1])
         except ValueError:
-            raise GatewayError("LLM message is not valid JSON.") from None
+            first = visible.find("{")
+            if first < 0:
+                raise GatewayError("LLM message is not valid JSON.") from None
+            try:
+                data, _ = json.JSONDecoder().raw_decode(visible, first)
+            except ValueError:
+                raise GatewayError("LLM message is not valid JSON.") from None
     if not isinstance(data, dict):
         raise GatewayError("LLM message must be a JSON object.")
     return data
@@ -206,7 +216,7 @@ class GatewayClient:
         finally:
             connection.close()
 
-    def complete(self, instructions: str, prompt: str) -> dict:
+    def _completion(self, instructions: str, prompt: str) -> tuple[str | list, str | None]:
         token_field = "max_completion_tokens" if self.host == "api.openai.com" else "max_tokens"
         body = json.dumps({
             "model": self.model,
@@ -248,13 +258,24 @@ class GatewayClient:
             finish_reason = choice.get("finish_reason")
         except (AttributeError, ValueError, KeyError, IndexError, TypeError):
             raise GatewayError("LLM gateway response does not contain choices[0].message.content.") from None
-        try:
-            result = completion_json(content)
-        except GatewayError:
-            if finish_reason == "length":
-                raise GatewayError("LLM response reached the token limit before producing valid JSON.") from None
-            raise
         if retry_context is not None:
             self.context = retry_context
             self.retry_untrusted_root = False
-        return result
+        return content, finish_reason
+
+    def complete(self, instructions: str, prompt: str) -> dict:
+        content, _ = self._completion(instructions, prompt)
+        try:
+            return completion_json(content)
+        except GatewayError:
+            instructions += "\nReturn ONLY a valid JSON object with no extra text."
+
+        content, finish_reason = self._completion(instructions, prompt)
+        try:
+            return completion_json(content)
+        except GatewayError as exc:
+            message = str(exc)
+            if finish_reason == "length":
+                message = "LLM response reached the token limit before producing valid JSON."
+            preview = " ".join(_message_text(content).splitlines())[:120] if isinstance(content, (str, list)) else ""
+            raise GatewayError(f"{message} Response preview: {preview}") from None

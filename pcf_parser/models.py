@@ -1,7 +1,7 @@
 from dataclasses import dataclass, field
 
 
-METADATA_FIELDS = ("hull_no", "ship_type", "plan_title", "plan_no", "comment_party", "approval_status")
+METADATA_FIELDS = ("hull_no", "ship_type", "plan_title", "plan_no", "comment_party", "approval_status", "rev_no")
 
 
 @dataclass
@@ -28,3 +28,4 @@ class Document:
     threads: list[Thread]
     warnings: list[str]
     raw_preview: list[dict] = field(default_factory=list)
+

@@ -21,8 +21,9 @@ from PIL import Image
 from pcf_parser import database
 from pcf_parser.cli import main
 from pcf_parser.ingest import ingest
-from pcf_parser.llm import GatewayClient, GatewayError
+from pcf_parser.llm import GatewayClient, GatewayError, completion_json
 from pcf_parser.parser import parse_document, search_text
+from pcf_parser.review import _review_prompt
 
 
 _HEADERS = ("No.", "Buyer’s Comments", "Builder's Reply", "Status")
@@ -239,6 +240,75 @@ class ParserTest(unittest.TestCase):
                 self.assertEqual(values["ship_type"], "174,000 CBM LNG CARRIER")
                 self.assertEqual(values["approval_status"], approval)
 
+    def test_painting_spec_prose_ordinals_are_not_rounds(self):
+        _write_split_word(self.docx)
+        word = make_word(self.docx)
+        coats = "1st coat: epoxy\n2nd coat: polyurethane"
+        word.tables[0].cell(3, 2).text = coats + "\n3rd: also literal in an explicitly labeled body"
+        word.save(self.docx)
+        turns = parse_document(self.docx).threads[0].turns
+        self.assertEqual([turn.round_label for turn in turns], ["a)", "b)"])
+        self.assertEqual(turns[0].buyer_comment, coats + "\n3rd: also literal in an explicitly labeled body")
+
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.append(_HEADERS)
+        sheet.append([1, "1st\n" + coats + "\n2nd – Confirm finish", "1st: Agreed\n2nd) Verified"])
+        workbook.save(self.xlsx)
+        workbook.close()
+        turns = parse_document(self.xlsx).threads[0].turns
+        self.assertEqual([turn.buyer_comment for turn in turns], [coats, "Confirm finish"])
+        self.assertEqual([turn.builder_reply for turn in turns], ["Agreed", "Verified"])
+
+    def test_hull_ship_and_revision_are_extracted_and_saved_after_migration(self):
+        _write_word(self.docx)
+        for hull, below, ship in (
+            ("hUlL\n nO. ：\n3228 / 3229\nVLCC", "", "VLCC"),
+            ("Hull No. 3228/3229", "7,000 TEU CONTAINER", "7,000 TEU CONTAINER"),
+        ):
+            with self.subTest(hull=hull):
+                word = make_word(self.docx)
+                table = word.tables[0]
+                table.cell(0, 0).text = hull
+                table.cell(0, 2).text = ""
+                table.cell(1, 0).text = below
+                table.add_row().cells[0].text = "Rev. No. 100"
+                word.save(self.docx)
+                document = parse_document(self.docx)
+                self.assertEqual(document.metadata["hull_no"], "3228/3229")
+                self.assertEqual(document.metadata["ship_type"], ship)
+                self.assertEqual(document.metadata["rev_no"], "100")
+
+        with closing(sqlite3.connect(self.db_path)) as old:
+            old.executescript(database._SCHEMA.replace("    rev_no TEXT,\n", ""))
+            with old:
+                old.execute("INSERT INTO pcf_documents (file_path, file_hash, file_type) VALUES ('old', 'hash', 'docx')")
+        with closing(database.connect(self.db_path)) as db:
+            self.assertIsNone(db.execute("SELECT rev_no FROM pcf_documents WHERE file_path = 'old'").fetchone()[0])
+            database.save(db, self.docx, "hash", "docx", document)
+            row = db.execute("SELECT hull_no, ship_type, rev_no FROM pcf_documents WHERE file_path = ?",
+                             (str(self.docx),)).fetchone()
+            self.assertEqual(tuple(row), ("3228/3229", "7,000 TEU CONTAINER", "100"))
+        with closing(database.connect(self.db_path)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM pcf_documents").fetchone()[0], 2)
+
+    def test_word_initial_column_is_mapped_per_table(self):
+        for header in ("BUYER'S INITIALS", "OWNER’S INITIAL", "CLASS INITIAL", "INITIAL"):
+            with self.subTest(header=header):
+                word = make_word()
+                word.add_table(rows=1, cols=1).cell(0, 0).text = "Plan Title: Painting Spec"
+                for headers, values in (
+                    (_HEADERS, ("1", "Confirm coating", "Confirmed", "Open")),
+                    ((*_HEADERS, header), ("1", "Confirm finish", "Verified", "Closed", "TBU / KOAS")),
+                ):
+                    table = word.add_table(rows=2, cols=len(headers))
+                    for row, texts in zip(table.rows, (headers, values)):
+                        for cell, value in zip(row.cells, texts):
+                            cell.text = value
+                word.save(self.docx)
+                threads = parse_document(self.docx).threads
+                self.assertEqual([thread.reviewer_initial for thread in threads], ["", "TBU / KOAS"])
+
     def test_search_text_filters_only_standalone_admin_lines(self):
         _write_split_excel(self.xlsx)
         thread = parse_document(self.xlsx).threads[0]
@@ -267,7 +337,8 @@ class ParserTest(unittest.TestCase):
         _write_split_excel(self.xlsx)
         with closing(sqlite3.connect(self.db_path)) as old:
             old.executescript(database._SCHEMA.replace("initial_comment TEXT,", "initial TEXT,")
-                              .replace("    reviewer_initial TEXT,\n", ""))
+                              .replace("    reviewer_initial TEXT,\n", "")
+                              .replace("    rev_no TEXT,\n", ""))
             with old:
                 old.execute("INSERT INTO pcf_documents VALUES (1, ?, 'old', 'xlsx', NULL, NULL, 'Test',"
                             " NULL, NULL, NULL, 'rule', CURRENT_TIMESTAMP)", (str(self.xlsx),))
@@ -324,7 +395,8 @@ class ParserTest(unittest.TestCase):
             self.assertEqual((body["model"], body["temperature"], body["stream"]), ("review-model", 0, False))
             self.assertEqual(body["max_tokens"], 4096)
             prompt = json.loads(body["messages"][1]["content"])
-            self.assertEqual(set(prompt), {"metadata", "threads", "warnings", "raw_preview"})
+            self.assertEqual(set(prompt), {"metadata", "threads", "warnings", "raw_preview", "total_threads"})
+            self.assertEqual(prompt["total_threads"], len(prompt["threads"]))
             self.assertTrue(prompt["raw_preview"])
             self.assertEqual(connection.request.call_count, 4)
         data = json.loads((parsed / "example.xlsx.json").read_text(encoding="utf-8"))
@@ -601,6 +673,48 @@ class ParserTest(unittest.TestCase):
         self.assertNotIn("fixture-key", "\n".join(logs.output))
         self.assertNotIn("sample document", "\n".join(logs.output))
 
+    def test_completion_json_recovers_object_from_explanatory_text(self):
+        for content in (
+            '{"verdict":"PASS"}',
+            'Here is the result: {"verdict":"PASS"}. Notes may contain {braces}.',
+            'Result {draft}:\n```json\n{"verdict":"PASS"}\n```\nEnd.',
+            '<think>Draft {invalid}</think> Final: {"verdict":"PASS"}',
+        ):
+            with self.subTest(content=content):
+                self.assertEqual(completion_json(content), {"verdict": "PASS"})
+        with self.assertRaisesRegex(GatewayError, "must be a JSON object"):
+            completion_json('[{"verdict":"PASS"}]')
+
+    def test_gateway_retries_invalid_json_once(self):
+        client = GatewayClient("gateway.example.test", 443, "review-model", "fixture-key", ssl.create_default_context())
+
+        def response(content):
+            return json.dumps({"choices": [{"message": {"content": content}}]}).encode()
+
+        with patch.object(client, "_request", side_effect=[response("invalid"), response('{"verdict":"PASS"}')]) as request:
+            self.assertEqual(client.complete("system", "document"), {"verdict": "PASS"})
+            self.assertEqual(request.call_count, 2)
+            first, second = [json.loads(call.args[0])["messages"] for call in request.call_args_list]
+            self.assertEqual(first[1], second[1])
+            self.assertEqual(second[0]["content"], "system\nReturn ONLY a valid JSON object with no extra text.")
+
+        invalid = "broken\r\n" + "x" * 140
+        with patch.object(client, "_request", return_value=response(invalid)) as request:
+            with self.assertRaises(GatewayError) as failure:
+                client.complete("system", "document")
+            self.assertEqual(request.call_count, 2)
+            self.assertEqual(str(failure.exception).split("Response preview: ")[1], ("broken " + "x" * 140)[:120])
+
+    def test_review_prompt_samples_threads_and_limits_turn_text(self):
+        turn = {"round_label": "a)", "buyer_comment": "가" * 450, "builder_reply": "b" * 500}
+        threads = [{"comment_no": str(i), "turns": [turn]} for i in range(65)]
+        prompt = json.loads(_review_prompt({"metadata": {}, "threads": threads, "warnings": [], "raw_preview": []}))
+        self.assertEqual(prompt["total_threads"], 65)
+        self.assertEqual(len(prompt["threads"]), 40)
+        self.assertEqual((prompt["threads"][0]["comment_no"], prompt["threads"][-1]["comment_no"]), ("0", "64"))
+        self.assertEqual(prompt["threads"][0]["turns"], [{**turn, "buyer_comment": "가" * 400, "builder_reply": "b" * 400}])
+        self.assertEqual(len(turn["buyer_comment"]), 450)
+
     def test_gateway_reports_truncated_json_and_times_out_clearly(self):
         client = GatewayClient("gateway.example.test", 443, "deepseek-test", "fixture-key", ssl.create_default_context())
         with patch("pcf_parser.llm.http.client.HTTPSConnection") as https:
@@ -718,3 +832,4 @@ class ParserTest(unittest.TestCase):
         with redirect_stdout(output):
             self.assertEqual(main(["search", '"pump capacity"', "--db", str(self.db_path)]), 0)
         self.assertEqual(len(json.loads(output.getvalue())[0]["turns"]), 5)
+
