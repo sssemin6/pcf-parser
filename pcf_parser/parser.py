@@ -30,19 +30,24 @@ _COLUMN = {
 _ROUND_LABEL = r"[a-z]\)|\d{1,3}(?:st|nd|rd|th)\b\)?"
 _ROUND = re.compile(rf"[ \t]*\(?(?P<label>{_ROUND_LABEL})[.\s:–-]*", re.I)
 _INLINE_ROUND = re.compile(
-    r"^[ \t]*\(?(?P<label>[a-z]\)|\d{1,3}(?:st|nd|rd|th)\b(?=[ \t]*(?:[:)–.\-]|\r?$))\)?)"
+    r"^[ \t]*\(?(?P<label>[a-z]\)|\d{1,3}(?:st|nd|rd|th)\b(?=[ \t]*(?:[:)–.\-]|\r?\n))\)?)"
     r"[. \t:–-]*", re.I | re.M,
 )
 _NUMBER = re.compile(r"[A-Za-z0-9]+(?:[./-][A-Za-z0-9]+)*\.?\)?")
 _FOLLOW_UP = re.compile(r"^(?:the\s+)?(?:builder|yard)\s+(?:is\s+)?look(?:s|ing)?\s+forward\s+to\b", re.I)
+_HULL_VALUE = r"[A-Z0-9]+(?:[ \t]*[./-][ \t]*[A-Z0-9]+)*"
 _HULL_INLINE = re.compile(
-    r"hull\s*(?:no\.?|number)(?:\s*[:：]\s*|\s+)(?=[\w ./-]*\d)"
-    r"([A-Z0-9]+(?:[ \t]*[./-][ \t]*[A-Z0-9]+)*)(?=[ \t]*(?:\r?\n|$))", re.I,
+    rf"\b(?P<label>{_METADATA['hull_no']})(?![\w.])"
+    rf"(?:(?:\s*[:：]\s*|\s+)(?P<value>{_HULL_VALUE})\b)?", re.I,
 )
+_SHIP_LABEL_VALUE = re.compile(rf"{_METADATA['ship_type']}(?:\s*[:：]\s*|\s+)([^\s:：].*)", re.I)
 _SHIP_DESCRIPTION = re.compile(
-    r".*\b(?:CBM|M[³3]|DWT|TEU|LNG|LPG|VLCC|PCTC|BULK|CONTAINER|CARRIER|TANKER|SHIP|VESSEL)\b.*",
+    r"(?<![A-Z])(?:CBM|M[³3]|DWT|TEU|CEU|GT)\b"
+    r"|\b(?:LNG|LPG|VLCC|ULCC|PCTC|FPSO|FSRU|BULK|CONTAINER|CARRIER|TANKER|SHIP|VESSEL"
+    r"|RO[ -]?RO|AFRAMAX|SUEZMAX|PANAMAX|CAPESIZE|HANDYMAX|HANDYSIZE|FERRY)\b",
     re.I,
 )
+_METADATA_LABEL = re.compile(rf"^(?:{'|'.join(_METADATA.values())})(?=\s|[:：]|$)", re.I)
 _APPROVAL = {label.casefold(): label for label in ("Approved", "Approved with comments", "Not approved", "Noted")}
 _CHECK = {"x", "✓", "✔", "v", "o"}
 _ADMIN = re.compile(
@@ -59,6 +64,26 @@ def _normalize(text: str) -> str:
     return " ".join(text.split()).removesuffix(":").removesuffix("：").strip().casefold()
 
 
+def _right_cell(cells: list[tuple[int, Cell]], position: int) -> Cell:
+    edge, cell = cells[position]
+    for column, neighbor in cells[position + 1:]:
+        if neighbor.origin != cell.origin:
+            return neighbor if column == edge + 1 else _EMPTY
+        edge = column
+    return _EMPTY
+
+
+def _ship_description(lines: list[str]) -> str:
+    for line in lines:
+        text = line.strip()
+        match = _SHIP_LABEL_VALUE.fullmatch(text)
+        if match:
+            return match[1]
+        if _SHIP_DESCRIPTION.search(text) and not _METADATA_LABEL.match(text):
+            return text
+    return ""
+
+
 def _metadata(table: Table, limit: int | None) -> dict[str, str]:
     found: dict[str, str] = {}
     ship_fallback = ""
@@ -71,21 +96,29 @@ def _metadata(table: Table, limit: int | None) -> dict[str, str]:
             if not cell.text:
                 continue
             text = cell.text.strip()
-            lines = text.splitlines()
-            hull = _HULL_INLINE.match(text)
+            hull = _HULL_INLINE.search(text)
             if hull:
-                found.setdefault("hull_no", re.sub(r"\s*([/-])\s*", r"\1", hull[1]))
-            if not ship_fallback and (hull or re.fullmatch(_METADATA["hull_no"], _normalize(lines[0]))):
-                below = table.rows.get(index + 1, {}) if limit is None or index + 1 < limit else {}
-                below_lines = [line.strip() for c in sorted(below)
-                              if c >= column and below[c].origin != cell.origin
-                              for line in below[c].text.splitlines()]
-                description = text[hull.end():].splitlines() if hull else lines[1:]
-                ship_fallback = next(
-                    (value for value in [*(line.strip() for line in description), *below_lines]
-                     if _SHIP_DESCRIPTION.fullmatch(value)
-                     and not re.fullmatch(_METADATA["ship_type"], _normalize(value))), "",
-                )
+                hull_value = hull["value"] or ""
+                has_inline_value = any(char.isdigit() for char in hull_value)
+                remainder = text[hull.end() if has_inline_value else hull.end("label"):]
+                same_line, _, following_lines = remainder.partition("\n")
+                description = following_lines.splitlines()
+                if not has_inline_value and not same_line.strip(" \t\r:："):
+                    neighbor_lines = _right_cell(cells, position).text.splitlines()
+                    if neighbor_lines:
+                        candidate = neighbor_lines[0].strip()
+                        if re.fullmatch(_HULL_VALUE, candidate, re.I) and any(char.isdigit() for char in candidate):
+                            hull_value = candidate
+                            description.extend(neighbor_lines[1:])
+                if any(char.isdigit() for char in hull_value):
+                    found.setdefault("hull_no", re.sub(r"\s*([./-])\s*", r"\1", hull_value))
+                if not ship_fallback:
+                    below = table.rows.get(index + 1, {}) if limit is None or index + 1 < limit else {}
+                    description.extend(
+                        line for c in sorted(below) if c >= column and below[c].origin != cell.origin
+                        for line in below[c].text.splitlines()
+                    )
+                    ship_fallback = _ship_description(description)
             approval = _APPROVAL.get(_normalize(cell.text))
             if approval and not checked_approval:
                 # A merged label may occupy multiple columns before the checkbox.
@@ -93,33 +126,20 @@ def _metadata(table: Table, limit: int | None) -> dict[str, str]:
                 if any(_normalize(row.get(c, _EMPTY).text) in _CHECK for c in (min(span) - 1, max(span) + 1)):
                     checked_approval = approval
             for field_name, pattern in _METADATA.items():
-                if field_name in found:
+                if field_name in found or field_name == "hull_no":
                     continue
-                match = re.fullmatch(rf"(?:{pattern})\s*[:：]\s*(.+)", cell.text, re.I)
-                is_label = re.fullmatch(pattern, _normalize(cell.text))
+                match = re.fullmatch(rf"(?:{pattern})\s*[:：]\s*(.+)", text, re.I)
+                is_label = re.fullmatch(pattern, _normalize(text))
                 if not match and not is_label and field_name == "rev_no":
-                    match = re.fullmatch(rf"(?:{pattern})\s+([A-Z0-9][A-Z0-9./-]*)", cell.text, re.I)
+                    match = re.fullmatch(rf"(?:{pattern})\s+([A-Z0-9][A-Z0-9./-]*)", text, re.I)
+                if not match and not is_label and field_name == "ship_type":
+                    match = _SHIP_LABEL_VALUE.fullmatch(text)
                 if match:
                     found[field_name] = match[1].strip()
                 elif is_label:
-                    edge = column
-                    for next_column, neighbor in cells[position + 1:]:
-                        if neighbor.origin == cell.origin:
-                            edge = next_column
-                            continue
-                        if next_column == edge + 1 and neighbor.text and not any(
-                            re.match(rf"(?:{label})(?:$|\s*[:：])", _normalize(neighbor.text))
-                            for label in _METADATA.values()
-                        ):
-                            if field_name == "hull_no":
-                                value, *description = neighbor.text.splitlines()
-                                found[field_name] = value.strip()
-                                if not ship_fallback:
-                                    ship_fallback = next((line.strip() for line in description
-                                                          if _SHIP_DESCRIPTION.fullmatch(line.strip())), "")
-                            else:
-                                found[field_name] = neighbor.text
-                        break
+                    neighbor = _right_cell(cells, position).text
+                    if neighbor and not _METADATA_LABEL.match(neighbor.strip()):
+                        found[field_name] = neighbor
     if ship_fallback:
         found.setdefault("ship_type", ship_fallback)
     if checked_approval:
@@ -161,7 +181,7 @@ class _Part:
     attachments: tuple[str, ...] = ()
 
 
-def _parts(cell: Cell, *, split_rounds: bool = True) -> list[_Part]:
+def _parts(cell: Cell, *, split_rounds: bool = True, allow_numeric_rounds: bool = True) -> list[_Part]:
     if not (cell.text or cell.has_image or cell.attachments):
         return []
     markers = _INLINE_ROUND.finditer(cell.text) if split_rounds else ()
@@ -169,6 +189,8 @@ def _parts(cell: Cell, *, split_rounds: bool = True) -> list[_Part]:
     start = 0
     label = ""
     for marker in markers:
+        if not allow_numeric_rounds and marker["label"][0].isdigit():
+            continue
         text = cell.text[start:marker.start()].strip()
         if text or label:
             parts.append(_Part(label, text))
@@ -183,12 +205,16 @@ def _parts(cell: Cell, *, split_rounds: bool = True) -> list[_Part]:
     return parts
 
 
-def _side_parts(cells: list[Cell], seen: set[object]) -> list[_Part]:
+def _side_parts(cells: list[Cell], seen: set[object], *, allow_numeric_rounds: bool) -> list[_Part]:
     parts: list[_Part] = []
     label = ""
     explicit_label = False
-    for cell in cells:
+    for index, cell in enumerate(cells):
         marker = _ROUND.fullmatch(cell.text) if not explicit_label else None
+        if marker and not allow_numeric_rounds and marker["label"][0].isdigit():
+            # A standalone number in the left subcolumn is still an explicit round label.
+            if index != 0 or len(cells) == 1:
+                marker = None
         if marker:
             explicit_label = True
             label = marker["label"].casefold()
@@ -197,7 +223,7 @@ def _side_parts(cells: list[Cell], seen: set[object]) -> list[_Part]:
         seen.add(cell.origin)
         if marker:
             cell = Cell(origin=cell.origin, has_image=cell.has_image, attachments=cell.attachments)
-        for part in _parts(cell, split_rounds=not explicit_label):
+        for part in _parts(cell, split_rounds=not explicit_label, allow_numeric_rounds=allow_numeric_rounds):
             label = part.label or label
             part.label = label
             if parts and _round_key(parts[-1].label) == _round_key(label):
@@ -276,8 +302,10 @@ class _ThreadState:
         self.thread.turns.append(turn)
 
     def add(self, buyer: list[Cell], builder: list[Cell], round_label: str) -> bool:
-        left_parts = _side_parts(buyer, self.seen)
-        right_parts = _side_parts(builder, self.seen)
+        families = {family for family, _ in self.turns_by_round}
+        allow_numeric_rounds = families != {"letter"}
+        left_parts = _side_parts(buyer, self.seen, allow_numeric_rounds=allow_numeric_rounds)
+        right_parts = _side_parts(builder, self.seen, allow_numeric_rounds=allow_numeric_rounds)
         pairs = _join_parts(left_parts, right_parts)
         for left, right in pairs:
             label = (left and left.label) or (right and right.label) or round_label
@@ -285,7 +313,7 @@ class _ThreadState:
             files = tuple(dict.fromkeys((left.attachments if left else ()) + (right.attachments if right else ())))
             self._add_turn(Turn(label, _with_tags(left), _with_tags(right), image, files))
         unmatched = left_parts and right_parts and any(left is None or right is None for left, right in pairs)
-        ambiguous = any(len(cell.text) >= 500 and len(parts) <= 1 and re.search(
+        ambiguous = allow_numeric_rounds and any(len(cell.text) >= 500 and len(parts) <= 1 and re.search(
             r"\b\d+(?:st|nd|rd|th)\b.*\b\d+(?:st|nd|rd|th)\b", cell.text, re.I | re.S
         ) for cells, parts in ((buyer, left_parts), (builder, right_parts)) if parts for cell in cells)
         return bool(unmatched or ambiguous)

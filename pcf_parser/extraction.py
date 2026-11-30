@@ -10,7 +10,7 @@ from .parser import ParseError, parse_document
 
 
 PARSE_REPORT = "_parse_report.json"
-_FORMAT_VERSION = 1
+_FORMAT_VERSION = 2
 
 
 def read_json(path: Path):
@@ -94,3 +94,4 @@ def parse_folder(root: Path, output: Path, *, force: bool = False) -> dict:
             report["failed"][relative.as_posix()] = f"{type(exc).__name__}: {exc}"
     write_json(output / PARSE_REPORT, report)
     return report
+

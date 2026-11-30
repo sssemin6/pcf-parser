@@ -292,6 +292,60 @@ class ParserTest(unittest.TestCase):
         with closing(database.connect(self.db_path)) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM pcf_documents").fetchone()[0], 2)
 
+    def test_painting_spec_cover_metadata_with_mixed_cell_layouts(self):
+        for cover, neighbor, below, revision, revision_value, ship in (
+            ("HULL NO. 3380", "Ship Type: LNG", "", "Rev. No. 100", "", "LNG"),
+            ("Hull No.: 3380", "", "174,000CBM", "Rev. No.", "100", "174,000CBM"),
+            ("Project / Hull No. 3380 (newbuilding)\nAframax", "", "", "Rev. No. 100", "", "Aframax"),
+            ("Project / Hull No.\n3380\nPCTC", "", "", "Rev. No. 100", "", "PCTC"),
+            ("Project / Hull No.:", "3380\nRo-Ro", "", "Rev. No.", "100", "Ro-Ro"),
+            ("Project / Hull No. 3380\nShip Type: FPSO", "", "", "Rev. No. 100", "", "FPSO"),
+        ):
+            with self.subTest(cover=cover, neighbor=neighbor):
+                word = make_word()
+                table = word.add_table(rows=3, cols=3)
+                table.cell(0, 0).merge(table.cell(0, 1)).text = cover
+                table.cell(0, 2).text = neighbor
+                table.cell(1, 0).text = below
+                table.cell(1, 1).text = "Plan Title: Painting Spec"
+                table.cell(2, 0).merge(table.cell(2, 1)).text = revision
+                table.cell(2, 2).text = revision_value
+                body = word.add_table(rows=2, cols=len(_HEADERS))
+                for row, values in zip(body.rows, (_HEADERS, ("1", "Confirm coating", "Verified", "Open"))):
+                    for cell, value in zip(row.cells, values):
+                        cell.text = value
+                word.save(self.docx)
+                metadata = parse_document(self.docx).metadata
+                self.assertEqual({field: metadata.get(field) for field in ("hull_no", "ship_type", "rev_no")},
+                                 {"hull_no": "3380", "ship_type": ship, "rev_no": "100"})
+
+    def test_lettered_word_thread_keeps_numeric_ordinals_in_later_body_cells(self):
+        word = make_word()
+        word.add_table(rows=1, cols=1).cell(0, 0).text = "Plan Title: Painting Spec"
+        body = word.add_table(rows=0, cols=len(_HEADERS))
+        long_text = "1st coat: epoxy\n2nd: " + "polyurethane " * 38 + "\n3rd\nFinish"
+        rows = (
+            _HEADERS,
+            ("1", "a) Verify coating", "a) Verified", "Open"),
+            ("", "b) Verify primer", "b) Verified", "Open"),
+            ("", long_text, "1st. Coating description", "Open"),
+            ("", "3rd", "Retain the ordinal in the original text", "Open"),
+            ("", "c) Final check", "c) Complete", "Closed"),
+            ("2", "1st: New comment", "1st: Reviewed", "Open"),
+        )
+        for values in rows:
+            for cell, value in zip(body.add_row().cells, values):
+                cell.text = value
+        word.save(self.docx)
+        document = parse_document(self.docx)
+        first, second = document.threads
+        self.assertEqual([turn.round_label for turn in first.turns], ["a)", "b)", "", "", "c)"])
+        self.assertEqual(first.turns[2].buyer_comment, long_text)
+        self.assertEqual(first.turns[2].builder_reply, "1st. Coating description")
+        self.assertEqual(first.turns[3].buyer_comment, "3rd")
+        self.assertEqual(second.turns[0].round_label, "1st")
+        self.assertEqual(document.warnings, ["Missing metadata: hull_no"])
+
     def test_word_initial_column_is_mapped_per_table(self):
         for header in ("BUYER'S INITIALS", "OWNER’S INITIAL", "CLASS INITIAL", "INITIAL"):
             with self.subTest(header=header):
@@ -384,6 +438,15 @@ class ParserTest(unittest.TestCase):
             connection.getresponse.return_value.status = 200
             connection.getresponse.return_value.read.return_value = response
             self.assertEqual(main(["parse", str(self.root), "--out", str(parsed)]), 0)
+            cached_path = parsed / "example.xlsx.json"
+            legacy = json.loads(cached_path.read_text(encoding="utf-8"))
+            legacy["schema_version"] = 1
+            legacy["metadata"]["hull_no"] = None
+            cached_path.write_text(json.dumps(legacy), encoding="utf-8")
+            self.assertEqual(main(["parse", str(self.root), "--out", str(parsed)]), 0)
+            refreshed = json.loads(cached_path.read_text(encoding="utf-8"))
+            self.assertGreater(refreshed["schema_version"], legacy["schema_version"])
+            self.assertEqual(refreshed["metadata"]["hull_no"], "3395-3401")
             self.assertEqual(main(["parse", str(self.root), "--out", str(parsed)]), 0)
             self.assertEqual(json.loads((parsed / "_parse_report.json").read_text(encoding="utf-8"))["unchanged"], 2)
             self.assertEqual(main(["review", str(parsed), "--out", str(feedback)]), 0)
@@ -394,6 +457,10 @@ class ParserTest(unittest.TestCase):
             body = json.loads(request.kwargs["body"])
             self.assertEqual((body["model"], body["temperature"], body["stream"]), ("review-model", 0, False))
             self.assertEqual(body["max_tokens"], 4096)
+            instructions = body["messages"][0]["content"]
+            for rule in ("has_image: true", "[IMAGE_ATTACHED]", "attachments: []",
+                         "image_attachment_mismatch", 'reviewer_initial: ""'):
+                self.assertIn(rule, instructions)
             prompt = json.loads(body["messages"][1]["content"])
             self.assertEqual(set(prompt), {"metadata", "threads", "warnings", "raw_preview", "total_threads"})
             self.assertEqual(prompt["total_threads"], len(prompt["threads"]))
