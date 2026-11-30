@@ -11,7 +11,7 @@ dependencies = [
     "openpyxl>=3.1,<4",
     "python-docx>=1.2,<2",
     "Pillow>=10",
-    "truststore>=0.10.5,<1; sys_platform == 'win32'",
+    "truststore==0.10.5; sys_platform == 'win32'",
 ]
 
 [project.scripts]
@@ -19,3 +19,6 @@ pcf-parser = "pcf_parser.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["pcf_parser*"]
+
+[tool.setuptools.package-data]
+pcf_parser = ["_vendor/*.whl"]

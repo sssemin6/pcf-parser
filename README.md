@@ -8,7 +8,7 @@ Plan Comments Form의 Excel·Word 파일을 읽어 문서 → 코멘트 스레�
 
 Windows용 ZIP은 압축을 푼 폴더에서 `run-pcf.cmd`를 더블클릭하면 실행됩니다. GitHub 소스에서 실행하는 경우에는 Python 3.10 이상을 설치하고 프로젝트 폴더에서 `py -3 -m pip install .`을 한 번 실행하세요.
 
-`pcf-source.txt`가 없거나 비어 있으면 최초 실행 때 한 번만 PCF 입력 폴더를 묻고, 입력한 경로를 실행 파일 옆에 UTF-8로 저장합니다. 이미 설정된 경우에는 바로 실행됩니다. 로컬 경로와 `\\server\share\folder` 형식의 UNC 경로를 지원하며, 기본 경로를 바꾸려면 `pcf-source.txt`를 수정하세요.
+GitHub 소스 ZIP과 Windows 실행 ZIP은 같은 Windows 계정의 `%LOCALAPPDATA%\PCF Parser\pcf-source.txt`를 공유합니다. 공유 설정이 비어 있으면 실행 파일 옆의 `pcf-source.txt`를 가져옵니다. 두 곳 모두 비어 있을 때만 입력 폴더를 한 번 묻습니다. 로컬 경로와 UNC 경로를 지원하며, 기본 경로는 `run-pcf.cmd --menu`의 3번에서 바꿀 수 있습니다.
 
 이후 `run-pcf.cmd`를 더블클릭하면 저장된 폴더에서 JSON 추출과 LLM 검토를 시작합니다. 결과는 원본 폴더의 `parsed/`와 `feedback/`에 저장됩니다. 원본 폴더 쓰기 권한이 필요합니다. 완료되면 저장 위치와 PASS·WARN·FAIL·오류 건수를 보여주고, 키를 누르면 창이 닫힙니다.
 
@@ -64,7 +64,7 @@ Windows에서 `C:\.env`가 있으면 게이트웨이 설정 전체를 해당 파
 
 ### 게이트웨이 TLS 인증서
 
-Windows 배포본은 기본적으로 Windows의 인증서 체인 검증을 사용합니다. GitHub 소스에서 `py -3 -m pip install .`을 실행해도 같은 검증 모듈이 설치됩니다. 별도 CA가 필요한 환경에서는 IT에서 제공한 PEM 인증서 번들의 경로를 `C:\.env`에 지정하세요.
+GitHub 소스 ZIP과 Windows 실행 ZIP에 동일한 `truststore` 모듈이 들어 있습니다. 별도 PEM을 지정하지 않은 Windows 실행에서는 이 모듈로 Windows 인증서 체인을 검증합니다. 사내 CA가 별도로 필요하면 IT에서 제공한 PEM 인증서 번들의 경로를 `C:\.env`에 지정하세요.
 
 ```dotenv
 PCF_LLM_TLS_VERIFY=1

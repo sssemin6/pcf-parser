@@ -17,6 +17,7 @@ _FENCE = re.compile(r"\s*\x60{3}(?:json)?[ \t]*\r?\n(.*?)\r?\n\x60{3}\s*", re.I 
 _ENV_NAME = "pcf-llm.env"
 _WINDOWS_ENV = Path(r"C:\.env") if os.name == "nt" else None
 _QUOTED_VALUE = re.compile(r"""(?:"([^"]*)"|'([^']*)')\s*(?:#.*)?""")
+_TRUSTSTORE_WHEEL = Path(__file__).with_name("_vendor") / "truststore-0.10.5-py3-none-any.whl"
 
 
 class GatewayError(RuntimeError):
@@ -72,13 +73,16 @@ def completion_json(content: str) -> dict:
 
 def _tls_context(verify: str, ca_file: str) -> ssl.SSLContext:
     if verify == "1" and not ca_file and sys.platform == "win32":
+        bundled = str(_TRUSTSTORE_WHEEL)
+        if _TRUSTSTORE_WHEEL.is_file() and bundled not in sys.path:
+            sys.path.insert(0, bundled)
         try:
             import truststore
         except ModuleNotFoundError as exc:
             if exc.name != "truststore":
                 raise
-        else:
-            return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            raise GatewayError("Windows TLS verification requires truststore. Re-extract the full PCF Parser ZIP.") from None
+        return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
 
     context = ssl.create_default_context()
     if ca_file:

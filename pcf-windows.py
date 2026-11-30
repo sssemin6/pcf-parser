@@ -5,7 +5,6 @@ from pathlib import Path
 import sqlite3
 import sys
 
-
 def read_source(config: Path) -> str:
     try:
         return config.read_text(encoding="utf-8-sig").strip().strip('"').strip()
@@ -13,14 +12,29 @@ def read_source(config: Path) -> str:
         return ""
 
 
-def run_automatic() -> int:
-    from pcf_parser.cli import run_pipeline
+def local_data_dir() -> Path:
+    return Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "PCF Parser"
+
+
+def load_source(config: Path) -> tuple[str, bool]:
+    saved = read_source(config)
+    if saved:
+        return saved, False
+    return read_source(Path(__file__).with_name("pcf-source.txt")), True
+
+
+def remember_source(config: Path, source: Path) -> None:
     from pcf_parser.extraction import write_text
 
-    config = Path(__file__).with_name("pcf-source.txt")
-    location = read_source(config)
-    first_run = not location
-    if first_run:
+    write_text(config, f"{source}\n")
+
+
+def run_automatic() -> int:
+    from pcf_parser.cli import run_pipeline
+
+    config = local_data_dir() / "pcf-source.txt"
+    location, save_source = load_source(config)
+    if not location:
         try:
             location = input("최초 설정: PCF 원본 문서 폴더 경로를 입력하세요: ").strip().strip('"').strip()
         except EOFError:
@@ -32,8 +46,8 @@ def run_automatic() -> int:
     if not source.is_dir():
         print(f"입력 폴더에 접근할 수 없습니다: {source}", file=sys.stderr)
         return 1
-    if first_run:
-        write_text(config, f"{source}\n")
+    if save_source:
+        remember_source(config, source)
 
     print(f"PCF 파싱 및 LLM 검토 중: {source}", flush=True)
     report, exit_code = run_pipeline(source, source)
@@ -51,9 +65,9 @@ def run_automatic() -> int:
 
 
 def run_menu(pcf_main) -> int:
-    config = Path(__file__).with_name("pcf-source.txt")
-    source = read_source(config)
-    local_data = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "PCF Parser"
+    local_data = local_data_dir()
+    config = local_data / "pcf-source.txt"
+    source, save_source = load_source(config)
     local_data.mkdir(parents=True, exist_ok=True)
     database = local_data / "pcf.sqlite3"
 
@@ -67,7 +81,13 @@ def run_menu(pcf_main) -> int:
         if choice == "3" or (choice in {"", "1", "4"} and not source):
             selected = input("입력 폴더 경로: ").strip().strip('"')
             if selected:
-                source = selected
+                folder = Path(selected).expanduser().absolute()
+                if not folder.is_dir():
+                    print(f"입력 폴더에 접근할 수 없습니다: {folder}")
+                    continue
+                source = str(folder)
+                remember_source(config, folder)
+                save_source = False
             continue
         if choice == "2":
             if not database.is_file():
@@ -85,6 +105,9 @@ def run_menu(pcf_main) -> int:
             except OSError as exc:
                 print(f"입력 폴더에 접근할 수 없습니다. {exc}")
                 continue
+            if save_source:
+                remember_source(config, Path(source).expanduser().absolute())
+                save_source = False
             if choice == "4":
                 default_output = local_data / "review"
                 output = input(f"작업 폴더 [Enter = {default_output}]: ").strip().strip('"')

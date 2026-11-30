@@ -133,6 +133,9 @@ class ParserTest(unittest.TestCase):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
+        appdata = patch.dict(os.environ, {"LOCALAPPDATA": str(self.root / "localappdata")})
+        appdata.start()
+        self.addCleanup(appdata.stop)
         self.xlsx = self.root / "example.xlsx"
         self.docx = self.root / "example.docx"
         self.db_path = self.root / "index.sqlite3"
@@ -353,25 +356,32 @@ class ParserTest(unittest.TestCase):
     def test_windows_launcher_runs_same_folder_pipeline_without_input(self):
         launcher = self.root / "pcf-windows.py"
         launcher.write_bytes(Path(__file__).resolve().parents[1].joinpath("pcf-windows.py").read_bytes())
+        other_launcher = self.root / "pcf-parser-main" / "pcf-windows.py"
+        other_launcher.parent.mkdir()
+        other_launcher.write_bytes(launcher.read_bytes())
         source = self.root / "원본 문서 (공유)"
         source.mkdir()
         _write_split_excel(source / "sample.xlsx")
         launcher.with_name("pcf-source.txt").write_text(str(source) + "\n", encoding="utf-8-sig")
         output = StringIO()
 
-        with (patch("sys.argv", [str(launcher)]),
-              patch("builtins.input", side_effect=AssertionError("An input prompt was shown")) as ask,
+        with (patch("builtins.input", side_effect=AssertionError("An input prompt was shown")) as ask,
               patch("pcf_parser.review.GatewayClient.from_env") as gateway,
-              redirect_stdout(output), self.assertRaises(SystemExit) as exited):
+              redirect_stdout(output)):
             gateway.return_value.model = "offline-test"
             gateway.return_value.complete.return_value = {
                 "verdict": "PASS", "metadata_issues": [], "thread_issues": [], "parser_fix_suggestions": [],
             }
-            runpy.run_path(str(launcher), run_name="__main__")
+            for entry in (launcher, other_launcher):
+                with patch("sys.argv", [str(entry)]), self.assertRaises(SystemExit) as exited:
+                    runpy.run_path(str(entry), run_name="__main__")
+                self.assertEqual(exited.exception.code, 0)
 
-        self.assertEqual(exited.exception.code, 0)
         ask.assert_not_called()
-        gateway.return_value.complete.assert_called_once()
+        self.assertEqual(gateway.return_value.complete.call_count, 2)
+        self.assertFalse(other_launcher.with_name("pcf-source.txt").exists())
+        self.assertEqual((self.root / "localappdata" / "PCF Parser" / "pcf-source.txt").read_text(encoding="utf-8").strip(),
+                         str(source))
         self.assertTrue((source / "parsed" / "sample.xlsx.json").is_file())
         self.assertTrue((source / "parsed" / "_parse_report.json").is_file())
         feedback = source / "feedback"
@@ -386,7 +396,8 @@ class ParserTest(unittest.TestCase):
         launcher.write_bytes(Path(__file__).resolve().parents[1].joinpath("pcf-windows.py").read_bytes())
         source = self.root / "초기 입력 폴더"
         source.mkdir()
-        config = launcher.with_name("pcf-source.txt")
+        config = self.root / "localappdata" / "PCF Parser" / "pcf-source.txt"
+        config.parent.mkdir(parents=True)
         for empty_config in (False, True):
             with self.subTest(empty_config=empty_config):
                 config.unlink(missing_ok=True)
@@ -501,11 +512,13 @@ class ParserTest(unittest.TestCase):
     def test_windows_gateway_uses_native_tls_verification_by_default(self):
         create_native_context = Mock()
         with (patch("pcf_parser.llm.sys.platform", "win32"),
+              patch("pcf_parser.llm.sys.path", sys.path[:]),
               patch.dict(sys.modules, {"truststore": SimpleNamespace(SSLContext=create_native_context)}),
               patch.dict(os.environ, {"PCF_LLM_URL": "https://gateway.example.test",
                                      "PCF_LLM_API_KEY": "fixture-key",
                                      "PCF_LLM_MODEL": "fixture-model"}, clear=True)):
             client = GatewayClient.from_env()
+            self.assertTrue(sys.path[0].endswith("truststore-0.10.5-py3-none-any.whl"))
         create_native_context.assert_called_once_with(ssl.PROTOCOL_TLS_CLIENT)
         self.assertIs(client.context, create_native_context.return_value)
 
