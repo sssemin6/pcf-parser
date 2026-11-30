@@ -155,7 +155,7 @@ class ParserTest(unittest.TestCase):
         self.assertEqual([t.round_label for t in first.turns], ["1st", "2nd", "3rd", "4th", "5th"])
         self.assertIn("[IMAGE_ATTACHED]", first.turns[1].buyer_comment)
         self.assertIn("[FILE_ATTACHED: sheet.pdf]", first.turns[1].buyer_comment)
-        self.assertEqual(first.turns[1].attachments, ("sheet.pdf",))
+        self.assertEqual(first.turns[1].attachments, ("sheet.pdf", "xl/media/image1.png"))
 
     def test_word_merges_and_pairs_replies_by_round_across_rows(self):
         _write_word(self.docx)
@@ -230,33 +230,40 @@ class ParserTest(unittest.TestCase):
         workbook = Workbook()
         workbook.active.append(_HEADERS)
         workbook.active.append([1, "Review", "See attached\nAttachment: plan.pdf"])
+        workbook.active.add_image(ExcelImage(_picture()), "C2")
         workbook.save(source)
         workbook.close()
         office_rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
         drawing = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"
         ole_object = (
-            f'<oleObjects><oleObject xmlns:r="{office_rel}" r:id="rId1">'
+            f'<oleObjects><oleObject xmlns:r="{office_rel}" r:id="rIdOle">'
             f'<objectPr><anchor><from xmlns:xdr="{drawing}"><xdr:row>1</xdr:row><xdr:col>2</xdr:col>'
             '</from></anchor></objectPr></oleObject></oleObjects>'
         )
         relationships = (
             '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-            f'<Relationship Id="rId1" Type="{office_rel}/oleObject" '
+            f'<Relationship Id="rIdOle" Type="{office_rel}/oleObject" '
             'Target="../embeddings/oleObject1.bin"/></Relationships>'
         )
+        from xml.etree import ElementTree
+
         with ZipFile(source) as original, ZipFile(self.xlsx, "w") as modified:
             for name in original.namelist():
                 data = original.read(name)
                 if name == "xl/worksheets/sheet1.xml":
                     data = data.replace(b"</worksheet>", (ole_object + "</worksheet>").encode())
+                if name == "xl/worksheets/_rels/sheet1.xml.rels":
+                    rels = ElementTree.fromstring(data)
+                    rels.extend(ElementTree.fromstring(relationships))
+                    data = ElementTree.tostring(rels)
                 modified.writestr(name, data)
-            modified.writestr("xl/worksheets/_rels/sheet1.xml.rels", relationships)
             modified.writestr("xl/embeddings/oleObject1.bin", b"synthetic")
 
         turn = parse_document(self.xlsx).threads[0].turns[0]
-        self.assertEqual(turn.attachments, ("plan.pdf", "oleObject1.bin"))
+        self.assertEqual(turn.attachments, ("plan.pdf", "oleObject1.bin", "xl/media/image1.png"))
         self.assertIn("[FILE_ATTACHED: plan.pdf]", turn.builder_reply)
         self.assertIn("[FILE_ATTACHED: oleObject1.bin]", turn.builder_reply)
+        self.assertTrue(turn.has_image)
 
     def test_excel_image_references_and_physical_anchors_survive_vertical_merge(self):
         source = self.root / "drawing.xlsx"
@@ -282,7 +289,7 @@ class ParserTest(unittest.TestCase):
         first, second, third = document.threads[0].turns
         self.assertEqual(first.buyer_comment, "Merged buyer text")
         self.assertFalse(first.has_image)
-        self.assertEqual(second.buyer_comment, "[IMAGE_ATTACHED]")
+        self.assertEqual(second.buyer_comment, "[IMAGE_ATTACHED]\n[FILE_ATTACHED: xl/media/image1.png]")
         self.assertTrue(second.has_image)
         self.assertFalse(third.has_image)
         self.assertIn(f"{sheet.title}, row 4, column 4: unresolved image reference", document.warnings)
@@ -308,8 +315,9 @@ class ParserTest(unittest.TestCase):
         excel_thread = parse_document(self.xlsx).threads[0]
         self.assertEqual(excel_thread.turns[0].buyer_comment, "Check pump capacity")
         self.assertEqual(excel_thread.turns[0].builder_reply, "Capacity is 500 m3/h")
-        self.assertEqual(excel_thread.turns[1].attachments, ("sketch.pdf",))
-        self.assertEqual(parse_document(self.docx).threads[0].turns[1].builder_reply, "[IMAGE_ATTACHED]")
+        self.assertEqual(excel_thread.turns[1].attachments, ("sketch.pdf", "xl/media/image1.png"))
+        self.assertEqual(parse_document(self.docx).threads[0].turns[1].builder_reply,
+                         "[IMAGE_ATTACHED]\n[FILE_ATTACHED: word/media/image1.png]")
 
     def test_inline_hull_capacity_description_and_checked_approval(self):
         _write_split_excel(self.xlsx)
@@ -456,8 +464,8 @@ class ParserTest(unittest.TestCase):
         cover.cell(1, 0).text = "Approved with comments"
         cover.cell(1, 1).text = "☑"
         cover.cell(2, 0).text = "Rev. No. 100"
-        cover.cell(2, 1).text = "Total: 2"
-        cover.cell(3, 0).text = "Open: 0"
+        cover.cell(2, 1).text = "Number of Total comments: 2"
+        cover.cell(3, 0).text = "Number of Open comments: 0"
         body = word.add_table(rows=0, cols=4)
         rows = [("REV.", "ORG.", "", ""), _HEADERS, ("", "", "Unassigned opening reply", ""),
                 ("1", "First", "Acknowledged", "CLOSED"), ("", "Merged continuation", "", ""),
@@ -473,6 +481,12 @@ class ParserTest(unittest.TestCase):
             for cell, value in zip(row.cells, values):
                 cell.text = value
         word.save(self.docx)
+        from pcf_parser.office import read_word
+
+        source_table = read_word(self.docx)[1]
+        self.assertEqual(source_table.merge_origins[(4, 0)], (3, 0))
+        self.assertEqual(source_table.merge_ranges[(3, 0)], (4, 0))
+        self.assertNotIn((5, 0), source_table.merge_origins)
         document = parse_document(self.docx)
         self.assertEqual([(t.source, t.comment_no) for t in document.threads],
                          [("Table 2", str(n)) for n in range(1, 6)] + [("Table 3", "1")])
@@ -531,7 +545,7 @@ class ParserTest(unittest.TestCase):
         self.assertEqual(document.threads[0].raw_status, "CLOSED")
         first, second = document.threads[0].turns
         self.assertEqual((first.round_label, first.builder_reply, first.has_image), ("1st", quoted, False))
-        self.assertEqual((second.round_label, second.has_image, second.attachments), ("2nd", True, ()))
+        self.assertEqual((second.round_label, second.has_image, second.attachments), ("2nd", True, ("xl/media/image1.png",)))
         self.assertEqual(document.comment_history, [
             {"source": sheet.title, "row": 4, "buyer_ref_no": "B-001", "buyer_date": "2026-10-01",
              "builder_ref_no": "Y-008", "builder_date": "2026-10-02"},
@@ -619,6 +633,57 @@ class ParserTest(unittest.TestCase):
                 self.assertEqual(parsed["metadata"]["open"], 0)
                 self.assertIsInstance(parsed["metadata"]["open"], int)
                 self.assertEqual(parsed["threads"][0]["raw_status"], "CLOSED")
+
+    def test_word_image_and_ole_are_attached_to_the_same_turn(self):
+        from docx.opc.constants import RELATIONSHIP_TYPE
+        from docx.opc.packuri import PackURI
+        from docx.opc.part import Part
+        from docx.oxml.ns import qn
+        from lxml import etree
+
+        _write_split_word(self.docx)
+        word = make_word(self.docx)
+        cell = word.tables[0].cell(4, 4)
+        embedded = Part(PackURI("/word/embeddings/oleObject1.bin"),
+                        "application/vnd.openxmlformats-officedocument.oleObject", b"fixture")
+        relation = word.part.relate_to(embedded, RELATIONSHIP_TYPE.OLE_OBJECT)
+        item = etree.Element("{urn:schemas-microsoft-com:office:office}OLEObject")
+        item.set(qn("r:id"), relation)
+        cell.paragraphs[0].add_run()._r.append(item)
+        word.save(self.docx)
+        first, second = parse_document(self.docx).threads[0].turns
+        self.assertEqual(first.attachments, ())
+        self.assertEqual(second.attachments, ("oleObject1.bin", "word/media/image1.png"))
+        self.assertTrue(second.has_image)
+
+    def test_excel_repeated_header_preserves_marker_shaped_body_cell(self):
+        from dataclasses import replace
+
+        from pcf_parser.office import read_excel
+
+        workbook = Workbook()
+        sheet = workbook.active
+        header = ("No.", "Buyer Comment", None, "Builder Reply", None, "Status")
+        sheet.append(header)
+        sheet.merge_cells("B1:C1")
+        sheet.merge_cells("D1:E1")
+        sheet.append([1, "1st", "Question", "1st", "QUOTE\n(A) Keep this\nUNQUOTE"])
+        sheet.append(header)
+        sheet.merge_cells("B3:C3")
+        sheet.merge_cells("D3:E3")
+        sheet.append([2, "Next question", None, "(A)", None, "Open"])
+        sheet.merge_cells("D4:E4")
+        workbook.save(self.xlsx)
+        workbook.close()
+        tables = read_excel(self.xlsx)
+        row = tables[0].rows[3]
+        row[4] = replace(row[4])
+        self.assertIsNot(row[3], row[4])
+        with patch("pcf_parser.parser.read_excel", return_value=tables):
+            document = parse_document(self.xlsx)
+        self.assertEqual(document.threads[0].turns[0].builder_reply, "QUOTE\n(A) Keep this\nUNQUOTE")
+        turn = document.threads[1].turns[0]
+        self.assertEqual((turn.round_label, turn.builder_reply), ("", "(A)"))
 
     def test_word_unresolved_image_reference_warns_without_claiming_an_image(self):
         from docx.oxml.ns import qn
@@ -726,7 +791,7 @@ class ParserTest(unittest.TestCase):
             self.assertEqual(main(["parse", str(self.root), "--out", str(parsed)]), 0)
             cached_path = parsed / "example.xlsx.json"
             legacy = json.loads(cached_path.read_text(encoding="utf-8"))
-            legacy["schema_version"] = 5
+            legacy["schema_version"] = 6
             legacy["metadata"]["hull_no"] = None
             cached_path.write_text(json.dumps(legacy), encoding="utf-8")
             self.assertEqual(main(["parse", str(self.root), "--out", str(parsed)]), 0)

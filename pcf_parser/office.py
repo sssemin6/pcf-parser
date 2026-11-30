@@ -27,6 +27,7 @@ class Table:
     rows: dict[int, dict[int, Cell]]
     warnings: list[str] = field(default_factory=list)
     merge_ranges: dict[tuple[int, int], tuple[int, int]] = field(default_factory=dict)
+    merge_origins: dict[tuple[int, int], tuple[int, int]] = field(default_factory=dict)
 
 
 _FILE_LABEL = re.compile(
@@ -124,7 +125,7 @@ def _sheet_objects(path: Path) -> dict:
             sheet = ElementTree.fromstring(archive.read(part))
             relationships = _relationships(archive, part)
             files: dict[tuple[int, int], list[str]] = {}
-            images: set[tuple[int, int]] = set()
+            images: dict[tuple[int, int], list[str]] = {}
             warnings = []
             for embedded in sheet.findall(".//{*}oleObject"):
                 target = _target(part, relationships.get(embedded.get(_REL_NS + "id")))
@@ -150,7 +151,7 @@ def _sheet_objects(path: Path) -> dict:
                         relationship = drawing_rels.get(ref)
                         target = _target(drawing, relationship)
                         if target in names and relationship is not None and relationship.get("Type", "").endswith("/image"):
-                            images.add(coordinate)
+                            images.setdefault(coordinate, []).append(target)
                         else:
                             row, column = coordinate
                             warnings.append(f"{name}, row {row + 1}, column {column + 1}: unresolved image reference")
@@ -158,7 +159,7 @@ def _sheet_objects(path: Path) -> dict:
     return result
 
 
-def _excel_table(sheet: Worksheet, embeddings: dict[tuple[int, int], list[str]], images: set[tuple[int, int]],
+def _excel_table(sheet: Worksheet, embeddings: dict[tuple[int, int], list[str]], images: dict[tuple[int, int], list[str]],
                  warnings: list[str], controls: dict[tuple[int, int], tuple[bool | None, str]]) -> Table:
     rows: dict[int, dict[int, Cell]] = {}
     # Visit stored cells so formatting an entire column cannot force a dense scan.
@@ -198,7 +199,7 @@ def _excel_table(sheet: Worksheet, embeddings: dict[tuple[int, int], list[str]],
             columns = range(column_start, region.max_col)
             cells.update(zip(columns, repeat(cell)))
 
-    for row, column in sorted(images | embeddings.keys()):
+    for row, column in sorted(images.keys() | embeddings.keys()):
         region = next((region for region in merged_ranges
                        if region.min_row <= row + 1 <= region.max_row
                        and region.min_col <= column + 1 <= region.max_col), None)
@@ -210,7 +211,9 @@ def _excel_table(sheet: Worksheet, embeddings: dict[tuple[int, int], list[str]],
         if cell.origin != origin:
             # A picture in a later row of a merge still belongs to its physical anchor row.
             cell = Cell(origin=origin)
-        files = tuple(dict.fromkeys(cell.attachments + tuple(embeddings.get((row, column), ()))))
+        coordinate = (row, column)
+        files = tuple(dict.fromkeys((*cell.attachments, *embeddings.get(coordinate, ()),
+                                    *images.get(coordinate, ()))))
         cell = replace(cell, has_image=cell.has_image or (row, column) in images, attachments=files)
         cells.update(zip(range(first_column, end_column), repeat(cell)))
     return Table(sheet.title, rows, warnings)
@@ -236,7 +239,7 @@ def read_excel(path: Path) -> list[Table]:
         reader.archive.read = read_without_drawings
         try:
             reader.read()
-            return [_excel_table(sheet, *objects.get(sheet.title, ({}, set(), [], {})))
+            return [_excel_table(sheet, *objects.get(sheet.title, ({}, {}, [], {})))
                     for sheet in reader.wb.worksheets]
         finally:
             reader.archive.close()
@@ -261,20 +264,22 @@ def read_word(path: Path) -> list[Table]:
                     if (relation := word_cell.part.rels.get(item.get(_REL_NS + "id"))) is not None
                     and not relation.is_external
                 )
-                image = False
+                image_refs = []
                 for drawing in node.xpath(".//w:drawing | .//w:pict"):
                     refs = [item.get(_REL_NS + key)
                             for item in drawing.xpath(".//*[local-name()='blip' or local-name()='imagedata']")
                             for key in ("embed", "link", "id") if item.get(_REL_NS + key)]
                     if not refs and not drawing.xpath(".//*[local-name()='blip' or local-name()='imagedata']"):
                         continue
-                    resolved = [ref for ref in refs if (relation := word_cell.part.rels.get(ref)) is not None
+                    resolved = [str(relation.target_part.partname).lstrip("/") for ref in refs
+                                if (relation := word_cell.part.rels.get(ref)) is not None
                                 and not relation.is_external and relation.reltype.endswith("/image")]
-                    image |= bool(resolved)
+                    image_refs.extend(resolved)
                     if not refs or len(resolved) != len(refs):
                         result.warnings.append(f"{result.name}, row {row_index + 1}, column {column + 1}: "
                                                "unresolved image reference")
-                files = tuple(dict.fromkeys(_filenames(text) + embedded))
+                files = tuple(dict.fromkeys((*_filenames(text), *embedded, *image_refs)))
+                image = bool(image_refs)
                 cell = Cell(text, (row_index, column), image, files)
                 start = previous.get(column) if node.vMerge == "continue" else None
                 if start is not None and result.merge_ranges[start.origin][1] != column + node.grid_span - 1:
@@ -283,14 +288,17 @@ def read_word(path: Path) -> list[Table]:
                     result.merge_ranges[start.origin] = (row_index, column + node.grid_span - 1)
                     if not (text or image or files):
                         cell = start
-                elif node.vMerge == "restart" or (node.vMerge == "continue" and text):
+                elif node.vMerge == "restart":
                     result.merge_ranges[cell.origin] = (row_index, column + node.grid_span - 1)
                 for offset in range(node.grid_span):
                     cells[column + offset] = cell
-                if start is not None:
-                    merged[column] = start
-                elif cell.origin in result.merge_ranges:
-                    merged[column] = cell
+                merge_start = start
+                if node.vMerge == "restart":
+                    merge_start = cell
+                if merge_start is not None:
+                    merged[column] = merge_start
+                    for offset in range(node.grid_span):
+                        result.merge_origins[row_index, column + offset] = merge_start.origin
                 column += node.grid_span
             result.rows[row_index] = cells
             previous = merged

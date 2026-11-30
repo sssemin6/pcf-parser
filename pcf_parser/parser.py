@@ -17,8 +17,8 @@ _METADATA = {
     "plan_title": r"(?:plan|drawing)\s*title",
     "plan_no": r"(?:plan|drawing)\s*(?:no\.?|number)",
     "comment_party": r"comment\s*party",
-    "total": r"total(?:\s+comments?)?",
-    "open": r"open(?:\s+comments?)?",
+    "total": r"(?:number\s+of\s+)?total(?:\s+comments?)?",
+    "open": r"(?:number\s+of\s+)?open(?:\s+comments?)?",
 }
 _COLUMN = {
     "number": r"(?:(?:comment|item)\s+)?(?:no\.?|number)|item|#",
@@ -101,7 +101,7 @@ def _approval_choices(row: dict[int, Cell]) -> set[str]:
     for cell in _row_cells(row, tuple(row)):
         text = _normalize(cell.text)
         for mark in _CHECK:
-            if text.startswith(mark + " ") or text.endswith(" " + mark):
+            if cell.checked is not False and (text.startswith(mark + " ") or text.endswith(" " + mark)):
                 label = text.removeprefix(mark + " ").removesuffix(" " + mark)
                 if label in _APPROVAL:
                     choices.add(_APPROVAL[label])
@@ -373,17 +373,40 @@ class _ThreadState:
         return bool(pairs), bool(left_parts and right_parts and any(left is None or right is None for left, right in pairs))
 
 
-def _round_subcolumns(table: Table) -> set[tuple[int, ...]]:
-    layouts = set()
+def _has_subcolumn(row: dict[int, Cell], columns: tuple[int, ...]) -> bool:
+    if len(columns) < 2 or (left := row.get(columns[0])) is None:
+        return False
+    right = row.get(columns[1])
+    return right is None or left.origin != right.origin
+
+
+def _round_subcolumns(table: Table) -> dict[int, set[str]]:
+    layouts: dict[int, set[str]] = {}
     headers = {}
-    for _, row in sorted(table.rows.items()):
-        headers = _headers(row) or headers
+    for index, row in sorted(table.rows.items()):
+        if new_headers := _headers(row):
+            headers = new_headers
+            roles: set[str] = set()
+            layouts[index] = roles
+            continue
         for role in ("buyer", "builder"):
             columns = headers.get(role, ())
-            if len(columns) > 1 and (left := row.get(columns[0])) is not None:
-                if left is not row.get(columns[1]) and _ROUND.fullmatch(left.text):
-                    layouts.add(columns)
+            if _has_subcolumn(row, columns) and _ROUND.fullmatch(row[columns[0]].text):
+                roles.add(role)
     return layouts
+
+
+def _word_number_cell(table: Table, index: int, column: int) -> Cell:
+    cell = table.rows[index].get(column, _EMPTY)
+    if cell.origin is not None and cell.origin == (index, column) and cell.text:
+        return cell
+    origin = table.merge_origins.get((index, column))
+    if origin is None or origin[1] != column:
+        return _EMPTY
+    end_row, end_column = table.merge_ranges[origin]
+    if not (origin[0] <= index <= end_row and origin[1] <= column <= end_column):
+        return _EMPTY
+    return table.rows[origin[0]][origin[1]]
 
 
 def _parse_table(table: Table, *, strict_number_span: bool) -> tuple[list[Thread], list[str], str, list[dict]]:
@@ -398,6 +421,7 @@ def _parse_table(table: Table, *, strict_number_span: bool) -> tuple[list[Thread
     seen_word_cells: set[object] = set()
     word_threads: dict[object, _ThreadState] = {}
     round_subcolumns = _round_subcolumns(table)
+    round_roles: set[str] = set()
     for index, row in sorted(table.rows.items()):
         first_text = next((cell.text for _, cell in sorted(row.items()) if cell.text), "")
         if not columns or re.match(r"^rev\.?(?:\s|:|$)", first_text, re.I):
@@ -409,6 +433,7 @@ def _parse_table(table: Table, *, strict_number_span: bool) -> tuple[list[Thread
         headers = _headers(row)
         if headers:
             columns = headers
+            round_roles = round_subcolumns[index]
             if strict_number_span:
                 current = None
             party = "Class" if _normalize(_field(row, columns, "buyer")).startswith("class") else "Buyer"
@@ -416,22 +441,21 @@ def _parse_table(table: Table, *, strict_number_span: bool) -> tuple[list[Thread
         if not columns:
             continue
 
-        number = _field(row, columns, "number")
+        number_cells = (_word_number_cell(table, index, columns["number"][0]),) if strict_number_span else (
+            _row_cells(row, columns["number"])
+        )
+        number = " ".join(cell.text for cell in number_cells if cell.text)
         if _normalize(number).rstrip(". )") in _RESERVED_NUMBERS:
+            current = None
             continue
-        number_cells = _row_cells(row, columns["number"])
         number_origin = number_cells[0].origin if number_cells else None
         buyer = _row_cells(row, columns["buyer"])
         builder = _row_cells(row, columns["builder"])
         status = _field(row, columns, "status")
         shared_round = _ROUND.fullmatch(_field(row, columns, "round"))
         round_label = shared_round["label"].casefold() if shared_round else ""
-        buyer_left, *buyer_body = columns["buyer"]
-        builder_left, *builder_body = columns["builder"]
-        buyer_split = (columns["buyer"] in round_subcolumns and buyer_left in row
-                       and row[buyer_left] is not row.get(buyer_body[0]))
-        builder_split = (columns["builder"] in round_subcolumns and builder_left in row
-                         and row[builder_left] is not row.get(builder_body[0]))
+        buyer_split = "buyer" in round_roles and _has_subcolumn(row, columns["buyer"])
+        builder_split = "builder" in round_roles and _has_subcolumn(row, columns["builder"])
         reason = "comment number missing"
         if _NUMBER.fullmatch(number):
             if current is None or current.number_origin != number_origin:
@@ -446,10 +470,8 @@ def _parse_table(table: Table, *, strict_number_span: bool) -> tuple[list[Thread
         elif number:
             current = None
             reason = "invalid comment number"
-        elif strict_number_span and current:
-            last_row, last_column = table.merge_ranges.get(current.number_origin, (-1, -1))
-            if index > last_row or not (current.number_origin[1] <= columns["number"][0] <= last_column):
-                current = None
+        elif strict_number_span:
+            current = None
         if current is None:
             seen = seen_word_cells if strict_number_span else set()
             left = _side_parts(buyer, seen, split_columns=buyer_split)
