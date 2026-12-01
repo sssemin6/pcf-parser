@@ -396,16 +396,14 @@ def _round_subcolumns(table: Table) -> dict[int, set[str]]:
 
 
 def _word_number_cell(table: Table, index: int, column: int) -> Cell:
-    cell = table.rows[index].get(column, _EMPTY)
-    if cell.origin is not None and cell.origin == (index, column) and (cell.text or cell.number_label):
-        return cell
     origin = table.merge_origins.get((index, column))
-    if origin is None or origin[1] != column:
+    if origin is not None:
+        end_row, end_column = table.merge_ranges[origin]
+        if origin[1] == column and origin[0] <= index <= end_row and column <= end_column:
+            return table.rows[origin[0]][column]
         return _EMPTY
-    end_row, end_column = table.merge_ranges[origin]
-    if not (origin[0] <= index <= end_row and origin[1] <= column <= end_column):
-        return _EMPTY
-    return table.rows[origin[0]][origin[1]]
+    cell = table.rows[index].get(column, _EMPTY)
+    return cell if cell.origin == (index, column) else _EMPTY
 
 
 def _parse_table(table: Table, *, strict_number_span: bool) -> tuple[list[Thread], list[str], str, list[dict]]:
@@ -487,7 +485,11 @@ def _parse_table(table: Table, *, strict_number_span: bool) -> tuple[list[Thread
                                    "attachments": list(dict.fromkeys(name for part in left + right
                                                                       for name in part.attachments))})
                 if strict_number_span:
-                    unassigned[-1]["block_start_row"] = block_origin[0] + 1 if block_origin else index + 1
+                    start, end = index, index
+                    if block_origin is not None:
+                        start = block_origin[0]
+                        end = table.merge_ranges[block_origin][0]
+                    unassigned[-1].update(block_start_row=start + 1, block_end_row=end + 1)
             continue
         if status:
             current.thread.raw_status = status

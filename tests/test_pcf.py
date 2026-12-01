@@ -511,6 +511,89 @@ class ParserTest(unittest.TestCase):
         metadata = parse_document(self.docx).metadata
         self.assertEqual((metadata["rev_no"], metadata["comment_rev"]), ("12", "100"))
 
+    def test_word_merged_owner_preserves_adjacent_numberless_blocks_and_table_scope(self):
+        from docx.oxml import OxmlElement
+
+        word = make_word()
+        cover = word.add_table(rows=1, cols=2)
+        cover.cell(0, 0).text = "Number of Total comments"
+        cover.cell(0, 1).text = "2"
+        table = word.add_table(rows=0, cols=4)
+
+        def append(target, values):
+            for cell, value in zip(target.add_row().cells, values):
+                cell.text = value
+
+        append(table, _HEADERS)
+        for _ in range(2):
+            append(table, ("", "", "", ""))
+        for block in range(4):
+            start = len(table.rows)
+            for offset in range(3):
+                marker = f"{block}-{offset}"
+                append(table, ("1." if block == offset == 0 else "",
+                               f"Buyer {marker}", f"Builder {marker}\nAttachment: evidence-{marker}.pdf", ""))
+            table.cell(start, 0).merge(table.cell(start + 2, 0))
+        append(table, ("", "Buyer outside", "Builder outside\nAttachment: evidence-outside.pdf", ""))
+        # A vMerge continuation's hidden text does not own a number.
+        for index in (4, 7):
+            paragraph = table.rows[index]._tr.tc_lst[0].find("{*}p")
+            run, text = OxmlElement("w:r"), OxmlElement("w:t")
+            text.text = "49."
+            run.append(text)
+            paragraph.append(run)
+        another = word.add_table(rows=0, cols=4)
+        append(another, _HEADERS)
+        append(another, ("1", "Buyer other", "Builder other\nAttachment: evidence-other.pdf", ""))
+        word.save(self.docx)
+
+        document = parse_document(self.docx)
+        self.assertEqual(document.metadata["total"], 2)
+        self.assertEqual([(thread.source, thread.comment_no, thread.source_rows) for thread in document.threads],
+                         [("Table 2", "1.", [4, 5, 6]), ("Table 3", "1", [2])])
+        unidentified = document.unassigned_rows
+        self.assertEqual([(row["source"], row["row"], row["block_start_row"], row["block_end_row"])
+                          for row in unidentified],
+                         [("Table 2", row, start, end) for start, end in ((7, 9), (10, 12), (13, 15), (16, 16))
+                          for row in range(start, end + 1)])
+        extracted = [turn for thread in document.threads for turn in thread.turns]
+        expected = [f"{block}-{offset}" for block in range(4) for offset in range(3)] + ["outside", "other"]
+        self.assertCountEqual([turn.buyer_comment for turn in extracted] +
+                              [row["buyer_comment"] for row in unidentified], [f"Buyer {key}" for key in expected])
+        self.assertCountEqual([turn.builder_reply.splitlines()[0] for turn in extracted] +
+                              [row["builder_reply"].splitlines()[0] for row in unidentified],
+                              [f"Builder {key}" for key in expected])
+        self.assertCountEqual([name for turn in extracted for name in turn.attachments] +
+                              [name for row in unidentified for name in row["attachments"]],
+                              [f"evidence-{key}.pdf" for key in expected])
+
+    def test_review_drops_preserved_block_claims_and_merge_advice_but_keeps_other_issues(self):
+        from pcf_parser.review import _normalize_review
+
+        parsed = {"unassigned_rows": [{"source": "Table 2", "row": 7, "block_start_row": 7, "block_end_row": 9}]}
+        verified = {"pattern": "missing_comment_rows", "detail": "Different source table",
+                    "evidence": {"source": "Table 3", "row": 7}}
+        report = {
+            "verdict": "WARN",
+            "metadata_issues": [],
+            "thread_issues": [
+                {"pattern": "missing_comment_block", "detail": "Preserved block",
+                 "evidence": {"source": "Table 2", "row": 7}},
+                {"pattern": "merge_unnumbered_blocks", "detail": "Merge into previous numbered item"},
+                {"pattern": "missing_unnumbered_rows", "detail": "No source location"},
+                verified,
+            ],
+            "parser_fix_suggestions": ["무번호 블록을 1번에 합치세요", "Merge adjacent blocks into comment 1",
+                                       "Retest the missing row in Table 3"],
+        }
+        normalized = _normalize_review(report, parsed)
+        self.assertEqual(normalized["verdict"], "WARN")
+        self.assertEqual(normalized["thread_issues"], [{"pattern": verified["pattern"], "detail": verified["detail"]}])
+        self.assertEqual(normalized["source_checks"][0]["pattern"], "missing_unnumbered_rows")
+        self.assertEqual(normalized["parser_fix_suggestions"], ["Retest the missing row in Table 3"])
+        report["thread_issues"].remove(verified)
+        self.assertEqual(_normalize_review(report, parsed)["verdict"], "PASS")
+
     def test_word_restores_cached_and_numbered_cells_and_keeps_unnumbered_merge_blocks(self):
         from docx.oxml import OxmlElement
         from docx.oxml.ns import qn
@@ -933,7 +1016,7 @@ class ParserTest(unittest.TestCase):
             self.assertEqual(main(["parse", str(self.root), "--out", str(parsed)]), 0)
             cached_path = parsed / "example.xlsx.json"
             legacy = json.loads(cached_path.read_text(encoding="utf-8"))
-            legacy["schema_version"] = 8
+            legacy["schema_version"] = 9
             legacy["metadata"]["hull_no"] = None
             cached_path.write_text(json.dumps(legacy), encoding="utf-8")
             self.assertEqual(main(["parse", str(self.root), "--out", str(parsed)]), 0)

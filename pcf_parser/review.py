@@ -44,8 +44,11 @@ metadata.total and metadata.open are source counts. A difference between a print
 count alone is never an issue. Null is expected when no stored value or formula cache is visible.
 For approval_status, total, or open, report a metadata issue only when a source value disagrees with
 the JSON. Include field and evidence (an object with source table name and 1-based row). Put uncertain
-claims in source_checks and exclude them from the verdict. Inspect unassigned_rows for source content
-with no confirmed comment number.
+claims in source_checks and exclude them from the verdict. Rows in unassigned_rows are preserved.
+Use their source, block_start_row and block_end_row to distinguish unnumbered merged blocks from
+independent rows. A preserved row with no recognizable number is not a missing comment block.
+For missing_comment_block or missing_comment_rows, cite source and the specific 1-based row in evidence.
+Do not recommend merging separate blocks, adding a number, or changing printed counts to resolve a blank No. cell.
 Do not raise WARN for these expected schema cases.
 total_threads gives the full thread count. The threads list may be sampled and turn text may be truncated.
 Do not report sampling or text truncation as an extraction issue.
@@ -112,6 +115,20 @@ def _evidenced_metadata(parsed: dict, issue: dict, field: str) -> bool:
     return False
 
 
+_MISSING_ROWS = {"missing_comment_block", "missing_comment_rows", "missing_unnumbered_block",
+                 "missing_unnumbered_rows", "unnumbered_block_missing"}
+_MERGE_BLOCKS = re.compile(
+    r"\b(?:merge|join|combine|consolidate|append)\s+(?:the\s+)?(?:separate\s+|adjacent\s+|"
+    r"unnumbered\s+|unassigned\s+|comment\s+)*(?:blocks?|threads?|comments?|rows?)\b"
+    r"|(?:무번호|미배정|별도|독립|인접)\s*(?:블록|스레드|행)[^.\n]{0,50}(?:합치|합쳐|붙이|붙여|통합|병합)"
+    r"|(?:블록|스레드|행)을?\s+[^.\n]{0,30}(?:합치|합쳐|붙이|붙여|통합|병합)", re.I,
+)
+
+
+def _preserved_rows(parsed: dict) -> set[tuple[str, int]]:
+    return {(row["source"], row["row"]) for row in parsed.get("unassigned_rows", [])}
+
+
 def _normalize_review(data: dict, parsed: dict) -> dict:
     verdict = data.get("verdict")
     if verdict not in _VERDICTS:
@@ -119,6 +136,7 @@ def _normalize_review(data: dict, parsed: dict) -> dict:
     normalized = {"verdict": verdict}
     removed_issue = False
     source_checks = []
+    preserved = _preserved_rows(parsed)
     for field in (*_ISSUE_FIELDS, "source_checks"):
         items = data.get(field, [] if field == "source_checks" else None)
         if not isinstance(items, list):
@@ -137,9 +155,19 @@ def _normalize_review(data: dict, parsed: dict) -> dict:
             if not protected:
                 protected = next((value for name, value in _SOURCE_FIELDS.items()
                                   if f"_{name}_" in f"_{alias}_"), "")
-            if alias in _COUNT_MISMATCH:
+            if alias in _COUNT_MISMATCH or (preserved and _MERGE_BLOCKS.search(issue["pattern"].replace("_", " "))):
                 removed_issue |= field in _ISSUE_FIELDS
                 continue
+            if alias in _MISSING_ROWS and preserved:
+                evidence = item.get("evidence")
+                if isinstance(evidence, dict) and isinstance(evidence.get("source"), str) and type(evidence.get("row")) is int:
+                    if (evidence["source"], evidence["row"]) in preserved:
+                        removed_issue |= field in _ISSUE_FIELDS
+                        continue
+                else:
+                    source_checks.append(issue)
+                    removed_issue |= field in _ISSUE_FIELDS
+                    continue
             if field == "source_checks" or (protected in _PROTECTED_FIELDS
                                             and not _evidenced_metadata(parsed, item, protected)):
                 source_checks.append(issue)
@@ -154,7 +182,9 @@ def _normalize_review(data: dict, parsed: dict) -> dict:
     suggestions = data.get("parser_fix_suggestions")
     if not isinstance(suggestions, list) or not all(isinstance(item, str) and item.strip() for item in suggestions):
         raise GatewayError("LLM feedback parser_fix_suggestions must contain strings.")
-    normalized["parser_fix_suggestions"] = [item.strip() for item in suggestions]
+    normalized["parser_fix_suggestions"] = [
+        item.strip() for item in suggestions if not (preserved and _MERGE_BLOCKS.search(item))
+    ]
     if removed_issue and normalized["verdict"] == "PASS":
         normalized["parser_fix_suggestions"] = []
     return normalized
